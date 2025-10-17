@@ -16,12 +16,13 @@ const (
 )
 
 type Config struct {
-	Version     string    `yaml:"version"     valid:"required,in(1.0.3)"`
-	Description string    `yaml:"description" valid:"optional"`
-	Pfcp        *Pfcp     `yaml:"pfcp"        valid:"required"`
-	Gtpu        *Gtpu     `yaml:"gtpu"        valid:"required"`
-	DnnList     []DnnList `yaml:"dnnList"     valid:"required"`
-	Logger      *Logger   `yaml:"logger"      valid:"required"`
+	Version                  string                               `yaml:"version"     valid:"required,in(1.0.3)"`
+	Description              string                               `yaml:"description" valid:"optional"`
+	Pfcp                     *Pfcp                                `yaml:"pfcp"        valid:"required"`
+	Gtpu                     *Gtpu                                `yaml:"gtpu"        valid:"required"`
+	DnnList                  []DnnList                            `yaml:"dnnList"     valid:"required"`
+	Logger                   *Logger                              `yaml:"logger"      valid:"required"`
+	RouterAdvertisements     map[string]*RouterAdvertisementProfile `yaml:"routerAdvertisements" valid:"optional"`
 }
 
 type Pfcp struct {
@@ -37,17 +38,44 @@ type Gtpu struct {
 }
 
 type IfInfo struct {
-	Addr   string `yaml:"addr"   valid:"required,host"`
-	Type   string `yaml:"type"   valid:"required,in(N3|N9)"`
-	Name   string `yaml:"name"   valid:"optional"`
-	IfName string `yaml:"ifname" valid:"optional"`
-	MTU    uint32 `yaml:"mtu"    valid:"optional"`
+	Addr       string `yaml:"addr"       valid:"required,host"`
+	Type       string `yaml:"type"       valid:"required,in(N3|N9)"`
+	Name       string `yaml:"name"       valid:"optional"`
+	IfName     string `yaml:"ifname"     valid:"optional"`
+	MTU        uint32 `yaml:"mtu"        valid:"optional"`
+	Addr6      string `yaml:"addr6"      valid:"optional,ipv6"`
+	LinkLocal  string `yaml:"linkLocal"  valid:"optional,ipv6"`
+	RaProfile  string `yaml:"raProfile"  valid:"optional"`
 }
 
 type DnnList struct {
-	Dnn       string `yaml:"dnn"       valid:"required"`
-	Cidr      string `yaml:"cidr"      valid:"required,cidr"`
-	NatIfName string `yaml:"natifname" valid:"optional"`
+	Dnn       string      `yaml:"dnn"       valid:"required"`
+	Cidr      string      `yaml:"cidr"      valid:"optional,cidr"`  // IPv4 pool
+	NatIfName string      `yaml:"natifname" valid:"optional"`
+	IPv6      *IPv6Pool   `yaml:"ipv6"      valid:"optional"`       // IPv6 pool
+}
+
+// IPv6Pool defines IPv6 address pool configuration for a DNN
+type IPv6Pool struct {
+	Prefix                 string   `yaml:"prefix"                 valid:"required,cidr"`
+	UePrefixLength         int      `yaml:"uePrefixLength"         valid:"optional"`
+	Allocation             string   `yaml:"allocation"             valid:"optional,in(random|delegated|manual)"`
+	RaProfile              string   `yaml:"raProfile"              valid:"optional"`
+	DelegatedPrefixLength  int      `yaml:"delegatedPrefixLength"  valid:"optional"`
+	StaticPrefixes         []string `yaml:"staticPrefixes"         valid:"optional"`
+}
+
+// RouterAdvertisementProfile defines Router Advertisement configuration for IPv6
+type RouterAdvertisementProfile struct {
+	Enable          bool     `yaml:"enable"          valid:"optional"`
+	RouterAddress   string   `yaml:"routerAddress"   valid:"optional,ipv6"`
+	PrefixLength    int      `yaml:"prefixLength"    valid:"optional"`
+	LinkMtu         uint32   `yaml:"linkMtu"         valid:"optional"`
+	Flags           uint8    `yaml:"flags"           valid:"optional"`
+	Lifetime        uint32   `yaml:"lifetime"        valid:"optional"`
+	ReachableTimer  uint32   `yaml:"reachableTimer"  valid:"optional"`
+	RetransTimer    uint32   `yaml:"retransTimer"    valid:"optional"`
+	DNS             []string `yaml:"dns"             valid:"optional"`
 }
 
 type Logger struct {

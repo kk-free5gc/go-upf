@@ -66,15 +66,43 @@ func NewDriver(wg *sync.WaitGroup, cfg *factory.Config) (Driver, error) {
 
 		link := driver.Link()
 		for _, dnn := range cfg.DnnList {
-			_, dst, err := net.ParseCIDR(dnn.Cidr)
-			if err != nil {
-				logger.MainLog.Errorln(err)
-				continue
+			hasIPv4 := dnn.Cidr != ""
+			hasIPv6 := dnn.IPv6 != nil && dnn.IPv6.Prefix != ""
+
+			// WNC: Process IPv4 pool (if configured)
+			if hasIPv4 {
+				_, dst, err := net.ParseCIDR(dnn.Cidr)
+				if err != nil {
+					logger.MainLog.Errorf("WNC: Failed to parse IPv4 CIDR for DNN %s: %v", dnn.Dnn, err)
+					continue
+				}
+				err = link.RouteAdd(dst)
+				if err != nil {
+					driver.Close()
+					return nil, errors.Wrapf(err, "WNC: Failed to add IPv4 route for DNN %s", dnn.Dnn)
+				}
+				logger.MainLog.Infof("WNC: Added IPv4 route for DNN %s: %s", dnn.Dnn, dnn.Cidr)
 			}
-			err = link.RouteAdd(dst)
-			if err != nil {
-				driver.Close()
-				return nil, err
+
+			// WNC: Process IPv6 pool (if configured)
+			if hasIPv6 {
+				_, dst6, err := net.ParseCIDR(dnn.IPv6.Prefix)
+				if err != nil {
+					logger.MainLog.Errorf("WNC: Failed to parse IPv6 prefix for DNN %s: %v", dnn.Dnn, err)
+					continue
+				}
+				err = link.RouteAdd(dst6)
+				if err != nil {
+					driver.Close()
+					return nil, errors.Wrapf(err, "WNC: Failed to add IPv6 route for DNN %s", dnn.Dnn)
+				}
+				logger.MainLog.Infof("WNC: Added IPv6 route for DNN %s: %s (UE prefix length: /%d)",
+					dnn.Dnn, dnn.IPv6.Prefix, dnn.IPv6.UePrefixLength)
+			}
+
+			// WNC: Log dual-stack configuration
+			if hasIPv4 && hasIPv6 {
+				logger.MainLog.Infof("WNC: DNN %s configured for dual-stack (IPv4 + IPv6)", dnn.Dnn)
 			}
 		}
 		return driver, nil
