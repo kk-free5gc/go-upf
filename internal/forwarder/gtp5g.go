@@ -39,6 +39,8 @@ type Gtp5g struct {
 	bsnl     *buffnetlink.Server
 	ps       *perio.Server
 	log      *logrus.Entry
+	version  string // WNC: Store gtp5g version for IPv6 feature detection
+	ipv6Supported bool // WNC: Runtime IPv6 support flag from kernel module
 }
 
 func OpenGtp5g(wg *sync.WaitGroup, addr string, mtu uint32) (*Gtp5g, error) {
@@ -147,6 +149,25 @@ func (g *Gtp5g) checkVersion() error {
 		return err
 	}
 
+	// WNC: Store version for legacy checks
+	g.version = gtp5gVer
+
+	// WNC: Query actual feature support from kernel module
+	features, err := gtp5gnl.GetFeatures(g.client)
+	if err != nil {
+		// Fallback to version-based detection for older kernels without GET_FEATURES
+		g.log.Warnf("WNC: Unable to query kernel features (may be older module): %v", err)
+		g.log.Infof("WNC: Falling back to version-based IPv6 detection")
+		// Set based on version check as fallback
+		minIPv6Ver, _ := version.NewVersion("0.9.0")
+		nowVer, _ := version.NewVersion(gtp5gVer)
+		g.ipv6Supported = (nowVer != nil && minIPv6Ver != nil && nowVer.GreaterThanOrEqual(minIPv6Ver))
+	} else {
+		// Use runtime feature flag from kernel module (respects ipv6_data_path param)
+		g.ipv6Supported = features.IPv6DataPath
+		g.log.Infof("WNC: Kernel reports IPv6 data path support: %v", g.ipv6Supported)
+	}
+
 	// compare version
 	expMinVer, err := version.NewVersion(expectedMinGtp5gVersion)
 	if err != nil {
@@ -166,7 +187,21 @@ func (g *Gtp5g) checkVersion() error {
 			nowVer, expectedMinGtp5gVersion, expectedMaxGtp5gVersion)
 	}
 
+	// WNC: Log IPv6 support capability
+	if g.SupportsIPv6() {
+		g.log.Infof("WNC: gtp5g version %s supports IPv6", gtp5gVer)
+	} else {
+		g.log.Warnf("WNC: gtp5g version %s does not support IPv6 (requires >= 0.9.0)", gtp5gVer)
+	}
+
 	return nil
+}
+
+// WNC: SupportsIPv6 checks if the gtp5g kernel module supports IPv6
+// This now uses the runtime feature flag from GTP5G_CMD_GET_FEATURES
+// which properly respects the ipv6_data_path module parameter
+func (g *Gtp5g) SupportsIPv6() bool {
+	return g.ipv6Supported
 }
 
 func (g *Gtp5g) Link() *Gtp5gLink {
@@ -183,6 +218,21 @@ func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool) (nl.AttrList, error) {
 		fd.Src, fd.Dst = fd.Dst, fd.Src
 		fd.SrcPorts, fd.DstPorts = fd.DstPorts, fd.SrcPorts
 	}
+
+	// WNC: Detect if addresses are IPv6
+	isIPv6 := false
+	if fd.Src != nil && fd.Src.IP != nil && fd.Src.IP.To4() == nil {
+		isIPv6 = true
+	}
+	if fd.Dst != nil && fd.Dst.IP != nil && fd.Dst.IP.To4() == nil {
+		isIPv6 = true
+	}
+
+	// WNC: Check IPv6 support if IPv6 addresses detected
+	if isIPv6 && !g.SupportsIPv6() {
+		return nil, fmt.Errorf("WNC: IPv6 SDF filter but gtp5g version %s lacks IPv6 support", g.version)
+	}
+
 	switch fd.Action {
 	case "permit":
 		attrs = append(attrs, nl.Attr{
@@ -210,22 +260,55 @@ func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool) (nl.AttrList, error) {
 		Type:  gtp5gnl.FLOW_DESCRIPTION_PROTOCOL,
 		Value: nl.AttrU8(fd.Proto),
 	})
-	attrs = append(attrs, nl.Attr{
-		Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_IPV4,
-		Value: nl.AttrBytes(fd.Src.IP),
-	})
-	attrs = append(attrs, nl.Attr{
-		Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_MASK,
-		Value: nl.AttrBytes(fd.Src.Mask),
-	})
-	attrs = append(attrs, nl.Attr{
-		Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_IPV4,
-		Value: nl.AttrBytes(fd.Dst.IP),
-	})
-	attrs = append(attrs, nl.Attr{
-		Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_MASK,
-		Value: nl.AttrBytes(fd.Dst.Mask),
-	})
+
+	// WNC: Add source address (IPv4 or IPv6)
+	if fd.Src != nil {
+		if isIPv6 {
+			attrs = append(attrs, nl.Attr{
+				Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_IPV6,
+				Value: nl.AttrBytes(fd.Src.IP.To16()),
+			})
+			attrs = append(attrs, nl.Attr{
+				Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_IPV6_MASK,
+				Value: nl.AttrBytes(fd.Src.Mask),
+			})
+			g.log.Infof("WNC: Flow descriptor with IPv6 source: %v", fd.Src)
+		} else {
+			attrs = append(attrs, nl.Attr{
+				Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_IPV4,
+				Value: nl.AttrBytes(fd.Src.IP.To4()),
+			})
+			attrs = append(attrs, nl.Attr{
+				Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_MASK,
+				Value: nl.AttrBytes(fd.Src.Mask),
+			})
+		}
+	}
+
+	// WNC: Add destination address (IPv4 or IPv6)
+	if fd.Dst != nil {
+		if isIPv6 {
+			attrs = append(attrs, nl.Attr{
+				Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_IPV6,
+				Value: nl.AttrBytes(fd.Dst.IP.To16()),
+			})
+			attrs = append(attrs, nl.Attr{
+				Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_IPV6_MASK,
+				Value: nl.AttrBytes(fd.Dst.Mask),
+			})
+			g.log.Infof("WNC: Flow descriptor with IPv6 destination: %v", fd.Dst)
+		} else {
+			attrs = append(attrs, nl.Attr{
+				Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_IPV4,
+				Value: nl.AttrBytes(fd.Dst.IP.To4()),
+			})
+			attrs = append(attrs, nl.Attr{
+				Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_MASK,
+				Value: nl.AttrBytes(fd.Dst.Mask),
+			})
+		}
+	}
+
 	attrs = append(attrs, nl.Attr{
 		Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_PORT,
 		Value: nl.AttrBytes(convertSlice(fd.SrcPorts)),
@@ -336,18 +419,39 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 			if err != nil {
 				break
 			}
-			attrs = append(attrs, nl.Attr{
-				Type: gtp5gnl.PDI_F_TEID,
-				Value: nl.AttrList{
-					{
-						Type:  gtp5gnl.F_TEID_I_TEID,
-						Value: nl.AttrU32(v.TEID),
-					},
-					{
-						Type:  gtp5gnl.F_TEID_GTPU_ADDR_IPV4,
-						Value: nl.AttrBytes(v.IPv4Address),
-					},
+			
+			// Start F-TEID attribute list
+			fteidAttrs := nl.AttrList{
+				{
+					Type:  gtp5gnl.F_TEID_I_TEID,
+					Value: nl.AttrU32(v.TEID),
 				},
+			}
+			
+			// WNC: Handle IPv4 GTP-U endpoint
+			if len(v.IPv4Address) > 0 {
+				fteidAttrs = append(fteidAttrs, nl.Attr{
+					Type:  gtp5gnl.F_TEID_GTPU_ADDR_IPV4,
+					Value: nl.AttrBytes(v.IPv4Address),
+				})
+			}
+			
+			// WNC: Handle IPv6 GTP-U endpoint (NEW)
+			if len(v.IPv6Address) > 0 {
+				if g.SupportsIPv6() {
+					fteidAttrs = append(fteidAttrs, nl.Attr{
+						Type:  gtp5gnl.F_TEID_GTPU_ADDR_IPV6,
+						Value: nl.AttrBytes(v.IPv6Address),
+					})
+					g.log.Infof("WNC: F-TEID GTP-U IPv6 endpoint: %v", net.IP(v.IPv6Address))
+				} else {
+					g.log.Warnf("WNC: F-TEID IPv6 address present but gtp5g version %s does not support IPv6", g.version)
+				}
+			}
+			
+			attrs = append(attrs, nl.Attr{
+				Type:  gtp5gnl.PDI_F_TEID,
+				Value: fteidAttrs,
 			})
 		case ie.NetworkInstance:
 		case ie.UEIPAddress:
@@ -355,10 +459,27 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 			if err != nil {
 				break
 			}
-			attrs = append(attrs, nl.Attr{
-				Type:  gtp5gnl.PDI_UE_ADDR_IPV4,
-				Value: nl.AttrBytes(v.IPv4Address),
-			})
+			
+			// WNC: Handle IPv4 UE address
+			if len(v.IPv4Address) > 0 {
+				attrs = append(attrs, nl.Attr{
+					Type:  gtp5gnl.PDI_UE_ADDR_IPV4,
+					Value: nl.AttrBytes(v.IPv4Address),
+				})
+			}
+			
+			// WNC: Handle IPv6 UE address (NEW)
+			if len(v.IPv6Address) > 0 {
+				if g.SupportsIPv6() {
+					attrs = append(attrs, nl.Attr{
+						Type:  gtp5gnl.PDI_UE_ADDR_IPV6,
+						Value: nl.AttrBytes(v.IPv6Address),
+					})
+					g.log.Infof("WNC: PDI UE IPv6 address: %v", net.IP(v.IPv6Address))
+				} else {
+					g.log.Warnf("WNC: IPv6 UE address present but gtp5g version %s does not support IPv6", g.version)
+				}
+			}
 		case ie.SDFFilter:
 			sdfIEs = append(sdfIEs, x)
 		case ie.ApplicationID:
@@ -1678,4 +1799,35 @@ func (g *Gtp5g) WritePacket(far *gtp5gnl.FAR, qer *gtp5gnl.QER, pkt []byte) erro
 	}
 	_, err = g.link.WriteTo(b, addr)
 	return err
+}
+
+// WNC: InjectRA sends Router Advertisement packet to UE via gtp5g kernel module (Phase 3.2.4)
+// This method is called by the HTTP handler when SMF requests RA injection
+func (g *Gtp5g) InjectRA(seid uint64, pdrID uint16, raPacket []byte) error {
+	// WNC: Check IPv6 capability before attempting RA injection
+	if !g.SupportsIPv6() {
+		return fmt.Errorf("WNC: RA injection not supported - gtp5g version %s lacks IPv6 support (requires >= 0.9.0)", g.version)
+	}
+
+	// Validate packet length before attempting injection
+	if len(raPacket) < 48 {
+		return fmt.Errorf("WNC: RA packet too short (%d bytes, minimum 48)", len(raPacket))
+	}
+
+	if g.client == nil {
+		return fmt.Errorf("WNC: gtp5gnl client not initialized")
+	}
+
+	g.log.Infof("WNC: Injecting RA packet (SEID=%d, PDR_ID=%d, packet_len=%d)",
+		seid, pdrID, len(raPacket))
+
+	// Call go-gtp5gnl InjectRA which sends netlink message to gtp5g kernel module
+	err := g.client.InjectRA(g.link.link.Index, seid, pdrID, raPacket)
+	if err != nil {
+		g.log.Errorf("WNC: Failed to inject RA (SEID=%d, PDR_ID=%d): %v", seid, pdrID, err)
+		return fmt.Errorf("WNC: RA injection failed: %w", err)
+	}
+
+	g.log.Infof("WNC: RA packet injected successfully (SEID=%d, PDR_ID=%d)", seid, pdrID)
+	return nil
 }

@@ -5,6 +5,8 @@ import (
 
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
+
+	"github.com/free5gc/go-upf/internal/forwarder"
 )
 
 func (s *PfcpServer) handleAssociationSetupRequest(
@@ -36,13 +38,23 @@ func (s *PfcpServer) handleAssociationSetupRequest(
 	node := s.NewNode(rnodeid, addr, s.driver)
 	s.rnodes[rnodeid] = node
 
+	// WNC: Build UPF Function Features with IPv6 capability flag
+	var upfFeatures uint8 = 0
+	if gtp5g, ok := s.driver.(*forwarder.Gtp5g); ok {
+		if gtp5g.SupportsIPv6() {
+			upfFeatures |= 0x01 // Bit 0: IPv6 support
+			s.log.Infof("WNC: Advertising IPv6 support to SMF (gtp5g version supports IPv6)")
+		} else {
+			s.log.Warnf("WNC: gtp5g does not support IPv6, not advertising IPv6 capability")
+		}
+	}
+
 	rsp := message.NewAssociationSetupResponse(
 		req.Header.SequenceNumber,
 		newIeNodeID(s.nodeID),
 		ie.NewCause(ie.CauseRequestAccepted),
 		ie.NewRecoveryTimeStamp(s.recoveryTime),
-		// TODO:
-		// ie.NewUPFunctionFeatures(),
+		ie.NewUPFunctionFeatures(upfFeatures),
 	)
 
 	err = s.sendRspTo(rsp, addr)

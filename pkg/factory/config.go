@@ -13,6 +13,7 @@ const (
 	UpfDefaultIPv4       = "127.0.0.8"
 	UpfPfcpDefaultPort   = 8805
 	UpfGtpDefaultPort    = 2152
+	UpfHttpDefaultPort   = 8080 // WNC: HTTP service for RA injection (Phase 3.2.4)
 )
 
 type Config struct {
@@ -23,6 +24,7 @@ type Config struct {
 	DnnList                  []DnnList                            `yaml:"dnnList"     valid:"required"`
 	Logger                   *Logger                              `yaml:"logger"      valid:"required"`
 	RouterAdvertisements     map[string]*RouterAdvertisementProfile `yaml:"routerAdvertisements" valid:"optional"`
+	HttpService              *HttpService                         `yaml:"httpService" valid:"optional"` // WNC: HTTP service config (Phase 3.2.4)
 }
 
 type Pfcp struct {
@@ -82,6 +84,13 @@ type Logger struct {
 	Enable       bool   `yaml:"enable"       valid:"optional"`
 	Level        string `yaml:"level"        valid:"required,in(trace|debug|info|warn|error|fatal|panic)"`
 	ReportCaller bool   `yaml:"reportCaller" valid:"optional"`
+}
+
+// WNC: HttpService configuration for Router Advertisement injection (Phase 3.2.4)
+type HttpService struct {
+	Enable bool   `yaml:"enable" valid:"optional"` // Enable HTTP endpoint for RA injection
+	Addr   string `yaml:"addr"   valid:"optional,host"`
+	Port   uint16 `yaml:"port"   valid:"optional"`
 }
 
 func (c *Config) GetVersion() string {

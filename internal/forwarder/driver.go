@@ -98,6 +98,22 @@ func NewDriver(wg *sync.WaitGroup, cfg *factory.Config) (Driver, error) {
 				}
 				logger.MainLog.Infof("WNC: Added IPv6 route for DNN %s: %s (UE prefix length: /%d)",
 					dnn.Dnn, dnn.IPv6.Prefix, dnn.IPv6.UePrefixLength)
+
+				// WNC: Assign gateway IPv6 address to upfgtp interface
+				// Use the first address in the pool as the gateway
+				gatewayIP := calculateGatewayIPv6(dst6)
+				if gatewayIP != nil {
+					// Use the pool prefix length for the gateway address on the interface
+					ones, _ := dst6.Mask.Size()
+					err = link.AddIPv6Address(gatewayIP, ones)
+					if err != nil {
+						logger.MainLog.Warnf("WNC: Failed to assign IPv6 gateway address for DNN %s: %v", dnn.Dnn, err)
+						// Don't fail completely - routing still works
+					} else {
+						logger.MainLog.Infof("WNC: Assigned IPv6 gateway %s/%d to upfgtp for DNN %s",
+							gatewayIP, ones, dnn.Dnn)
+					}
+				}
 			}
 
 			// WNC: Log dual-stack configuration
@@ -108,4 +124,34 @@ func NewDriver(wg *sync.WaitGroup, cfg *factory.Config) (Driver, error) {
 		return driver, nil
 	}
 	return nil, errors.Errorf("not support forwarder:%q", cfgGtpu.Forwarder)
+}
+
+// WNC: calculateGatewayIPv6 calculates the gateway IPv6 address for a pool
+// Returns the first usable address in the IPv6 network (network address + 1)
+func calculateGatewayIPv6(ipNet *net.IPNet) net.IP {
+	if ipNet == nil || ipNet.IP == nil {
+		return nil
+	}
+
+	// Ensure it's IPv6
+	if ipNet.IP.To4() != nil {
+		return nil
+	}
+
+	// Get the network address
+	networkIP := ipNet.IP.Mask(ipNet.Mask)
+
+	// Create a copy and increment by 1 to get the first usable address
+	gatewayIP := make(net.IP, len(networkIP))
+	copy(gatewayIP, networkIP)
+
+	// Increment the IP address by 1 (start from the last byte)
+	for i := len(gatewayIP) - 1; i >= 0; i-- {
+		gatewayIP[i]++
+		if gatewayIP[i] != 0 {
+			break // No carry needed
+		}
+	}
+
+	return gatewayIP
 }

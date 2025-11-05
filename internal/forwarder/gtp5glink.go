@@ -1,8 +1,10 @@
 package forwarder
 
 import (
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"syscall"
 
 	"github.com/khirono/go-nl"
@@ -99,6 +101,14 @@ func OpenGtp5gLink(mux *nl.Mux, addr string, mtu uint32, log *logrus.Entry) (*Gt
 		g.Close()
 		return nil, errors.Wrap(err, "up")
 	}
+
+	// WNC: Enable IPv6 forwarding on upfgtp interface
+	err = enableIPv6Forwarding("upfgtp", log)
+	if err != nil {
+		log.Warnf("WNC: Failed to enable IPv6 forwarding on upfgtp: %v", err)
+		// Don't fail completely - IPv4 still works
+	}
+
 	link, err := gtp5gnl.GetLink("upfgtp")
 	if err != nil {
 		g.Close()
@@ -106,6 +116,21 @@ func OpenGtp5gLink(mux *nl.Mux, addr string, mtu uint32, log *logrus.Entry) (*Gt
 	}
 	g.link = link
 	return g, nil
+}
+
+// WNC: enableIPv6Forwarding enables IPv6 packet forwarding on the specified interface
+func enableIPv6Forwarding(ifName string, log *logrus.Entry) error {
+	// Enable IPv6 forwarding for the specific interface
+	// Path: /proc/sys/net/ipv6/conf/<interface>/forwarding
+	sysctlPath := fmt.Sprintf("/proc/sys/net/ipv6/conf/%s/forwarding", ifName)
+
+	err := os.WriteFile(sysctlPath, []byte("1"), 0644)
+	if err != nil {
+		return errors.Wrapf(err, "WNC: failed to write to %s", sysctlPath)
+	}
+
+	log.Infof("WNC: Enabled IPv6 forwarding on interface %s", ifName)
+	return nil
 }
 
 func (g *Gtp5gLink) Close() {
@@ -150,6 +175,36 @@ func (g *Gtp5gLink) RouteAdd(dst *net.IPNet) error {
 		return err
 	}
 	return rtnlroute.Create(g.client, r)
+}
+
+// WNC: AddIPv6Address assigns an IPv6 address to the gtp5g interface
+// This is typically used to assign the gateway address from the IPv6 pool
+func (g *Gtp5gLink) AddIPv6Address(ipv6Addr net.IP, prefixLen int) error {
+	if ipv6Addr.To4() != nil {
+		return errors.New("WNC: provided address is not IPv6")
+	}
+
+	// Use ip command to add IPv6 address
+	// ip -6 addr add <ipv6>/<prefixLen> dev <interface>
+	addrStr := fmt.Sprintf("%s/%d", ipv6Addr.String(), prefixLen)
+	cmd := exec.Command("ip", "-6", "addr", "add", addrStr, "dev", g.link.Name)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		// Check if address already exists (not an error)
+		if len(output) > 0 && (string(output) == "RTNETLINK answers: File exists\n" ||
+			string(output) == "") {
+			g.log.Infof("WNC: IPv6 address %s already exists on interface %s",
+				addrStr, g.link.Name)
+			return nil
+		}
+		return errors.Wrapf(err, "WNC: failed to add IPv6 address %s to %s: %s",
+			addrStr, g.link.Name, string(output))
+	}
+
+	g.log.Infof("WNC: Added IPv6 address %s to interface %s",
+		addrStr, g.link.Name)
+	return nil
 }
 
 func (g *Gtp5gLink) WriteTo(b []byte, addr net.Addr) (int, error) {

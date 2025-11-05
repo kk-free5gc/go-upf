@@ -53,3 +53,4 @@ require (
 	google.golang.org/protobuf v1.33.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+replace github.com/free5gc/go-gtp5gnl => github.com/kk-free5gc/go-gtp5gnl

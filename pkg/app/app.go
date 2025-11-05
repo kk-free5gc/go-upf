@@ -11,6 +11,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/free5gc/go-upf/internal/forwarder"
+	"github.com/free5gc/go-upf/internal/http"
 	"github.com/free5gc/go-upf/internal/logger"
 	"github.com/free5gc/go-upf/internal/pfcp"
 	"github.com/free5gc/go-upf/pkg/factory"
@@ -22,6 +23,7 @@ type UpfApp struct {
 	cfg        *factory.Config
 	driver     forwarder.Driver
 	pfcpServer *pfcp.PfcpServer
+	httpServer *http.Server // WNC: HTTP server for RA injection (Phase 3.2.4)
 }
 
 func NewApp(cfg *factory.Config) (*UpfApp, error) {
@@ -81,6 +83,13 @@ func (u *UpfApp) Run() error {
 	u.driver.HandleReport(u.pfcpServer)
 	u.pfcpServer.Start(&u.wg)
 
+	// WNC: Start HTTP server for RA injection (Phase 3.2.4)
+	u.httpServer = http.NewServer(u.cfg, u.driver)
+	if err := u.httpServer.Start(&u.wg); err != nil {
+		logger.MainLog.Errorf("WNC: Failed to start HTTP server: %v", err)
+		return err
+	}
+
 	logger.MainLog.Infoln("UPF started")
 
 	// Wait for interrupt signal to gracefully shutdown
@@ -108,6 +117,10 @@ func (u *UpfApp) listenShutdownEvent() {
 	}()
 
 	<-u.ctx.Done()
+	// WNC: Stop HTTP server first (Phase 3.2.4)
+	if u.httpServer != nil {
+		u.httpServer.Stop()
+	}
 	if u.pfcpServer != nil {
 		u.pfcpServer.Stop()
 	}
