@@ -79,9 +79,21 @@ func NewDriver(wg *sync.WaitGroup, cfg *factory.Config) (Driver, error) {
 				err = link.RouteAdd(dst)
 				if err != nil {
 					driver.Close()
-					return nil, errors.Wrapf(err, "WNC: Failed to add IPv4 route for DNN %s", dnn.Dnn)
+					return nil, errors.Wrapf(err, "WNC: Failed to add IPv4 route for DNN %s (CIDR: %s). "+
+						"This is a FATAL error - UPF will stop due to duplicate or conflicting routes. "+
+						"Please check upfcfg.yaml for duplicate DNN entries with the same CIDR, "+
+						"or remove other preconfigured existing routes with: sudo ip route del %s dev upfgtp",
+						dnn.Dnn, dnn.Cidr, dnn.Cidr)
 				}
-				logger.MainLog.Infof("WNC: Added IPv4 route for DNN %s: %s", dnn.Dnn, dnn.Cidr)
+				snssaiStr := ""
+				if dnn.Snssai != nil {
+					if dnn.Snssai.Sd != "" {
+						snssaiStr = fmt.Sprintf(" (S-NSSAI: SST:%d SD:%s)", dnn.Snssai.Sst, dnn.Snssai.Sd)
+					} else {
+						snssaiStr = fmt.Sprintf(" (S-NSSAI: SST:%d)", dnn.Snssai.Sst)
+					}
+				}
+				logger.MainLog.Infof("WNC: Added IPv4 route for DNN %s%s: %s", dnn.Dnn, snssaiStr, dnn.Cidr)
 			}
 
 			// WNC: Process IPv6 pool (if configured)
@@ -94,10 +106,22 @@ func NewDriver(wg *sync.WaitGroup, cfg *factory.Config) (Driver, error) {
 				err = link.RouteAdd(dst6)
 				if err != nil {
 					driver.Close()
-					return nil, errors.Wrapf(err, "WNC: Failed to add IPv6 route for DNN %s", dnn.Dnn)
+					return nil, errors.Wrapf(err, "WNC: Failed to add IPv6 route for DNN %s (Prefix: %s). "+
+						"This is a FATAL error - UPF will stop due to duplicate or conflicting routes. "+
+						"Please check upfcfg.yaml for duplicate DNN entries with the same IPv6 prefix, "+
+						"or remove other preconfigured existing routes with: sudo ip -6 route del %s dev upfgtp",
+						dnn.Dnn, dnn.IPv6.Prefix, dnn.IPv6.Prefix)
 				}
-				logger.MainLog.Infof("WNC: Added IPv6 route for DNN %s: %s (UE prefix length: /%d)",
-					dnn.Dnn, dnn.IPv6.Prefix, dnn.IPv6.UePrefixLength)
+				snssaiStr := ""
+				if dnn.Snssai != nil {
+					if dnn.Snssai.Sd != "" {
+						snssaiStr = fmt.Sprintf(" (S-NSSAI: SST:%d SD:%s)", dnn.Snssai.Sst, dnn.Snssai.Sd)
+					} else {
+						snssaiStr = fmt.Sprintf(" (S-NSSAI: SST:%d)", dnn.Snssai.Sst)
+					}
+				}
+				logger.MainLog.Infof("WNC: Added IPv6 route for DNN %s%s: %s (UE prefix length: /%d)",
+					dnn.Dnn, snssaiStr, dnn.IPv6.Prefix, dnn.IPv6.UePrefixLength)
 
 				// WNC: Assign gateway IPv6 address to upfgtp interface
 				// Use the first address in the pool as the gateway

@@ -450,9 +450,14 @@ func TestNewFlowDesc(t *testing.T) {
 		},
 	}
 
+	// WNC: Sample UE IP addresses for testing new newFlowDesc signature
+	ueIPv4 := net.ParseIP("10.0.0.1")
+	ueIPv6 := net.ParseIP("2001:db8::1")
+
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			attrs, err := g.newFlowDesc(tt.s, tt.swapSrcDst)
+			// WNC: Call newFlowDesc with UE IP context
+			attrs, err := g.newFlowDesc(tt.s, tt.swapSrcDst, ueIPv4, ueIPv6)
 			if tt.err == nil {
 				if err != nil {
 					t.Fatal(err)

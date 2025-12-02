@@ -55,6 +55,13 @@ type DnnList struct {
 	Cidr      string      `yaml:"cidr"      valid:"optional,cidr"`  // IPv4 pool
 	NatIfName string      `yaml:"natifname" valid:"optional"`
 	IPv6      *IPv6Pool   `yaml:"ipv6"      valid:"optional"`       // IPv6 pool
+	Snssai    *Snssai     `yaml:"snssai"    valid:"optional"`       // Optional S-NSSAI for logging
+}
+
+// Snssai represents S-NSSAI (Single Network Slice Selection Assistance Information)
+type Snssai struct {
+	Sst int32  `yaml:"sst" valid:"required"` // Slice/Service Type (0-255)
+	Sd  string `yaml:"sd"  valid:"optional"` // Slice Differentiator (6 hex digits, optional)
 }
 
 // IPv6Pool defines IPv6 address pool configuration for a DNN
@@ -82,7 +89,7 @@ type RouterAdvertisementProfile struct {
 
 type Logger struct {
 	Enable       bool   `yaml:"enable"       valid:"optional"`
-	Level        string `yaml:"level"        valid:"required,in(trace|debug|info|warn|error|fatal|panic)"`
+	Level        string `yaml:"level"        valid:"required,in(trace|debug|info|warn|error|fatal|panic|wnc_trace)"`
 	ReportCaller bool   `yaml:"reportCaller" valid:"optional"`
 }
 

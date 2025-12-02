@@ -8,6 +8,10 @@ import (
 )
 
 func TestParseFlowDesc(t *testing.T) {
+	// WNC: Sample UE IP addresses for testing new ParseFlowDesc signature
+	ueIPv4 := net.ParseIP("10.0.0.1")
+	ueIPv6 := net.ParseIP("2001:db8::1")
+
 	cases := []struct {
 		name string
 		s    string
@@ -126,16 +130,18 @@ func TestParseFlowDesc(t *testing.T) {
 			},
 		},
 		{
-			name: "any to assign",
+			name: "any to assigned",
 			s:    "permit out ip from any to assigned",
 			fd: FlowDesc{
 				Action: "permit",
 				Dir:    "out",
 				Proto:  0xff,
+				// WNC: New behavior - "any" returns ::/0 wildcard for IPv6 session (ueIPv6 present)
 				Src: &net.IPNet{
 					IP:   net.IPv6zero,
 					Mask: net.CIDRMask(0, 128),
 				},
+				// WNC: New behavior - "assigned" returns ::/0 wildcard for IPv6 session (ueIPv6 present)
 				Dst: &net.IPNet{
 					IP:   net.IPv6zero,
 					Mask: net.CIDRMask(0, 128),
@@ -145,7 +151,8 @@ func TestParseFlowDesc(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			fd, err := ParseFlowDesc(tt.s)
+			// WNC: Call ParseFlowDesc with UE IP context
+			fd, err := ParseFlowDesc(tt.s, ueIPv4, ueIPv6)
 			if tt.err == nil {
 				if err != nil {
 					t.Fatal(err)

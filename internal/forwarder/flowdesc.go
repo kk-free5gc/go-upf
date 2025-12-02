@@ -31,7 +31,10 @@ type FlowDesc struct {
 	DstPorts [][]uint16
 }
 
-func ParseFlowDesc(s string) (*FlowDesc, error) {
+// WNC: Modified signature to accept ueIPv4 and ueIPv6 for "any"/"assigned" fallback.
+// These parameters are passed to ParseFlowDescIPNet to determine the correct wildcard
+// type based on session type (IPv4 vs IPv6).
+func ParseFlowDesc(s string, ueIPv4 net.IP, ueIPv6 net.IP) (*FlowDesc, error) {
 	fd := new(FlowDesc)
 	token := strings.Fields(s)
 	pos := 0
@@ -84,7 +87,8 @@ func ParseFlowDesc(s string) (*FlowDesc, error) {
 	if pos >= len(token) {
 		return nil, fmt.Errorf("too few fields %v", len(token))
 	}
-	src, err := ParseFlowDescIPNet(token[pos])
+	// WNC: Pass UE IP context to ParseFlowDescIPNet for "any"/"assigned" handling
+	src, err := ParseFlowDescIPNet(token[pos], ueIPv4, ueIPv6)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +115,8 @@ func ParseFlowDesc(s string) (*FlowDesc, error) {
 	if pos >= len(token) {
 		return nil, fmt.Errorf("too few fields %v", len(token))
 	}
-	dst, err := ParseFlowDescIPNet(token[pos])
+	// WNC: Pass UE IP context to ParseFlowDescIPNet for "any"/"assigned" handling
+	dst, err := ParseFlowDescIPNet(token[pos], ueIPv4, ueIPv6)
 	if err != nil {
 		return nil, err
 	}
@@ -128,17 +133,61 @@ func ParseFlowDesc(s string) (*FlowDesc, error) {
 	return fd, nil
 }
 
-func ParseFlowDescIPNet(s string) (*net.IPNet, error) {
+// WNC: ParseFlowDescIPNet is used when building the SDF filter section inside the PDI (and therefore the PDR).
+// Modified to accept ueIPv4 and ueIPv6 to determine the correct wildcard type for "any"/"assigned".
+// The gtp5g kernel module requires at least SRC_IPV4 or SRC_IPV6 to be present in the flow description
+// (validated at gtp5g/src/genl/genl_pdr.c:807-814). We must return the correct wildcard based on
+// session type to satisfy kernel validation.
+func ParseFlowDescIPNet(s string, ueIPv4 net.IP, ueIPv6 net.IP) (*net.IPNet, error) {
 	if s == "any" || s == "assigned" {
-		return &net.IPNet{
-			IP:   net.IPv6zero,
-			Mask: net.CIDRMask(0, 128),
-		}, nil
+		/* WNC:
+		"any" means "match any peer", "assigned" means "match whichever UE IP the PDR already bound."
+
+		Previously we returned nil, which caused the kernel to reject PDRs with -EINVAL because
+		no SRC/DST IP attributes were sent. The kernel requires explicit IP addresses.
+
+		Solution: Return appropriate wildcard based on session type:
+		- IPv6 session (ueIPv6 present): return ::/0 (match any IPv6)
+		- IPv4 session (ueIPv4 present): return 0.0.0.0/0 (match any IPv4)
+		- Dual-stack: prefer IPv6 if both present
+		- Fallback: return 0.0.0.0/0 if neither present
+
+		This satisfies kernel validation while maintaining "match any" semantics.
+		The actual UE anchoring lives in the PDI/FAR; the flow description wildcard
+		just passes kernel validation without restricting packet matching.
+
+		Reference: issue_gtp5g_sdf_filter_solution_251125.md
+		*/
+
+		// WNC: Determine session type from UE IP addresses
+		if ueIPv6 != nil && len(ueIPv6) > 0 {
+			// IPv6 session - return ::/0 wildcard
+			return &net.IPNet{
+				IP:   net.IPv6zero,         // ::
+				Mask: net.CIDRMask(0, 128), // /0 - match any IPv6
+			}, nil
+		} else if ueIPv4 != nil && len(ueIPv4) > 0 {
+			// IPv4 session - return 0.0.0.0/0 wildcard
+			return &net.IPNet{
+				IP:   net.IPv4zero,        // 0.0.0.0
+				Mask: net.CIDRMask(0, 32), // /0 - match any IPv4
+			}, nil
+		} else {
+			// Fallback: no UE IP available, default to IPv4 wildcard
+			return &net.IPNet{
+				IP:   net.IPv4zero,
+				Mask: net.CIDRMask(0, 32),
+			}, nil
+		}
 	}
+
+	// WNC: Parse explicit CIDR notation (e.g., "10.0.0.0/8")
 	_, ipnet, err := net.ParseCIDR(s)
 	if err == nil {
 		return ipnet, nil
 	}
+
+	// WNC: Parse single IP address (e.g., "10.0.0.1")
 	ip := net.ParseIP(s)
 	if ip == nil {
 		return nil, fmt.Errorf("invalid address %v", s)

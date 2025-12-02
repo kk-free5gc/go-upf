@@ -1,6 +1,8 @@
 package forwarder
 
 import (
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"sync"
@@ -9,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/hashicorp/go-version"
+	"github.com/khirono/go-genl"
 	"github.com/khirono/go-nl"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
@@ -28,6 +31,9 @@ const (
 	expectedMinGtp5gVersion string = "0.9.5"
 	expectedMaxGtp5gVersion string = "0.10.0"
 )
+
+// WNC: Native byte order for netlink TLV serialization
+var native binary.ByteOrder = gtp5gnl.NativeEndian()
 
 type Gtp5g struct {
 	mux      *nl.Mux
@@ -208,9 +214,13 @@ func (g *Gtp5g) Link() *Gtp5gLink {
 	return g.link
 }
 
-func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool) (nl.AttrList, error) {
+// WNC: Modified signature to accept ueIPv4 and ueIPv6 for "any"/"assigned" fallback.
+// These parameters are passed to ParseFlowDesc which will use them to determine
+// the correct wildcard type (IPv4 0.0.0.0/0 vs IPv6 ::/0) based on session type.
+func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool, ueIPv4 net.IP, ueIPv6 net.IP) (nl.AttrList, error) {
 	var attrs nl.AttrList
-	fd, err := ParseFlowDesc(s)
+	// WNC: Pass UE IP context to ParseFlowDesc for "any"/"assigned" handling
+	fd, err := ParseFlowDesc(s, ueIPv4, ueIPv6)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +346,11 @@ func convertSlice(ports [][]uint16) []byte {
 	return b
 }
 
-func (g *Gtp5g) newSdfFilter(i *ie.IE, srcIf uint8) (nl.AttrList, error) {
+// WNC: Modified signature to accept ueIPv4 and ueIPv6 for flow description fallback.
+// When flow description contains "any" or "assigned", we need to know the session type
+// (IPv4 vs IPv6) to emit the correct wildcard (0.0.0.0/0 vs ::/0) that satisfies
+// kernel validation at gtp5g/src/genl/genl_pdr.c:807-814.
+func (g *Gtp5g) newSdfFilter(i *ie.IE, srcIf uint8, ueIPv4 net.IP, ueIPv6 net.IP) (nl.AttrList, error) {
 	var attrs nl.AttrList
 
 	v, err := i.SDFFilter()
@@ -346,7 +360,8 @@ func (g *Gtp5g) newSdfFilter(i *ie.IE, srcIf uint8) (nl.AttrList, error) {
 
 	if v.HasFD() {
 		swapSrcDst := (srcIf == ie.SrcInterfaceAccess)
-		fd, err := g.newFlowDesc(v.FlowDescription, swapSrcDst)
+		// WNC: Pass UE IP context to newFlowDesc for "any"/"assigned" handling
+		fd, err := g.newFlowDesc(v.FlowDescription, swapSrcDst, ueIPv4, ueIPv6)
 		if err != nil {
 			return nil, err
 		}
@@ -402,6 +417,10 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 
 	var srcIf uint8
 	var sdfIEs []*ie.IE
+	// WNC: Capture UE IP addresses for flow description fallback logic
+	var ueIPv4 net.IP
+	var ueIPv6 net.IP
+
 	for _, x := range ies {
 		switch x.Type {
 		case ie.SourceInterface:
@@ -466,6 +485,8 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 					Type:  gtp5gnl.PDI_UE_ADDR_IPV4,
 					Value: nl.AttrBytes(v.IPv4Address),
 				})
+				// WNC: Capture for flow description fallback
+				ueIPv4 = net.IP(v.IPv4Address)
 			}
 			
 			// WNC: Handle IPv6 UE address (NEW)
@@ -476,6 +497,8 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 						Value: nl.AttrBytes(v.IPv6Address),
 					})
 					g.log.Infof("WNC: PDI UE IPv6 address: %v", net.IP(v.IPv6Address))
+					// WNC: Capture for flow description fallback
+					ueIPv6 = net.IP(v.IPv6Address)
 				} else {
 					g.log.Warnf("WNC: IPv6 UE address present but gtp5g version %s does not support IPv6", g.version)
 				}
@@ -486,8 +509,9 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 		}
 	}
 
+	// WNC: Process SDF filters with UE IP context for "any"/"assigned" fallback
 	for _, x := range sdfIEs {
-		v, err := g.newSdfFilter(x, srcIf)
+		v, err := g.newSdfFilter(x, srcIf, ueIPv4, ueIPv6)
 		if err == nil {
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDI_SDF_FILTER,
@@ -499,9 +523,166 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 	return attrs, nil
 }
 
+// WNC: dumpPDRNetlinkRequest builds and dumps the complete netlink request (including headers)
+// that would be sent to the kernel for CreatePDR/UpdatePDR. This shows the exact TLV layout
+// (nlmsg_len, command, offsets, hex dump) needed to correlate with kernel gtp5g_dev_config_pdr logs.
+func dumpPDRNetlinkRequest(client *gtp5gnl.Client, link *gtp5gnl.Link, oid gtp5gnl.OID, attrs []nl.Attr, isUpdate bool, prefix string) string {
+	var dump string
+
+	// WNC: Build the netlink request exactly as CreatePDROID/UpdatePDROID does
+	var flags int
+	var cmdName string
+	if isUpdate {
+		flags = syscall.NLM_F_REPLACE | syscall.NLM_F_ACK
+		cmdName = "CMD_ADD_PDR (UPDATE)"
+	} else {
+		flags = syscall.NLM_F_EXCL | syscall.NLM_F_ACK
+		cmdName = "CMD_ADD_PDR (CREATE)"
+	}
+
+	req := nl.NewRequest(client.ID, flags)
+	err := req.Append(genl.Header{Cmd: gtp5gnl.CMD_ADD_PDR})
+	if err != nil {
+		return fmt.Sprintf("%s ERROR building genl header: %v\n", prefix, err)
+	}
+
+	pdrid, ok := oid.ID()
+	if !ok {
+		return fmt.Sprintf("%s ERROR: invalid OID: %v\n", prefix, oid)
+	}
+
+	// WNC: Append LINK and PDR_ID attributes
+	err = req.Append(&nl.AttrList{
+		{
+			Type:  gtp5gnl.LINK,
+			Value: nl.AttrU32(link.Index),
+		},
+		{
+			Type:  gtp5gnl.PDR_ID,
+			Value: nl.AttrU16(pdrid),
+		},
+	})
+	if err != nil {
+		return fmt.Sprintf("%s ERROR appending LINK/PDR_ID: %v\n", prefix, err)
+	}
+
+	// WNC: Append SEID if present
+	seid, ok := oid.SEID()
+	if ok {
+		err = req.Append(&nl.Attr{
+			Type:  gtp5gnl.PDR_SEID,
+			Value: nl.AttrU64(seid),
+		})
+		if err != nil {
+			return fmt.Sprintf("%s ERROR appending SEID: %v\n", prefix, err)
+		}
+	}
+
+	// WNC: Append the PDR attributes
+	err = req.Append(nl.AttrList(attrs))
+	if err != nil {
+		return fmt.Sprintf("%s ERROR appending PDR attrs: %v\n", prefix, err)
+	}
+
+	// WNC: Serialize the complete request to show what the kernel receives
+	var totalLen int
+	for _, iov := range req.Iovs {
+		totalLen += int(iov.Len)
+	}
+
+	buf := make([]byte, totalLen)
+	offset := 0
+	for _, iov := range req.Iovs {
+		iovBytes := (*[1 << 30]byte)(unsafe.Pointer(iov.Base))[:iov.Len:iov.Len]
+		copy(buf[offset:], iovBytes)
+		offset += int(iov.Len)
+	}
+
+	// WNC: Dump the complete netlink message with headers
+	dump += fmt.Sprintf("%s Netlink Request Dump for %s:\n", prefix, cmdName)
+	dump += fmt.Sprintf("%s   Total buffer length: %d bytes\n", prefix, len(buf))
+	dump += fmt.Sprintf("%s   Header.Len (nlmsg_len): %d\n", prefix, req.Header.Len)
+	dump += fmt.Sprintf("%s   SEID: 0x%x, PDR_ID: %d\n", prefix, seid, pdrid)
+	dump += fmt.Sprintf("%s   Raw hex dump:\n%s", prefix, hex.Dump(buf))
+
+	// WNC: Parse and log netlink attributes (skip netlink header 16 bytes + genl header 4 bytes)
+	if len(buf) > 20 {
+		dump += fmt.Sprintf("%s   Parsed attributes (offset 20+):\n", prefix)
+		dump += parseNetlinkAttrs(buf[20:], prefix, 0)
+	}
+
+	return dump
+}
+
+// WNC: parseNetlinkAttrs recursively parses and logs netlink attributes showing the actual
+// TLV structure with NLA_F_NESTED flags, lengths, and types as the kernel sees them.
+func parseNetlinkAttrs(buf []byte, prefix string, depth int) string {
+	var dump string
+	indent := ""
+	for i := 0; i < depth; i++ {
+		indent += "  "
+	}
+
+	offset := 0
+	attrIndex := 0
+	for offset < len(buf) {
+		if len(buf[offset:]) < 4 {
+			dump += fmt.Sprintf("%s%s  [remaining %d bytes - too short for attr header]\n",
+				prefix, indent, len(buf[offset:]))
+			break
+		}
+
+		// WNC: Parse attribute header (4 bytes: 2 bytes len, 2 bytes type)
+		attrLen := native.Uint16(buf[offset : offset+2])
+		attrType := native.Uint16(buf[offset+2 : offset+4])
+
+		if attrLen < 4 || int(attrLen) > len(buf[offset:]) {
+			dump += fmt.Sprintf("%s%s  [attr %d] INVALID: len=%d type=%d (remaining=%d)\n",
+				prefix, indent, attrIndex, attrLen, attrType, len(buf[offset:]))
+			break
+		}
+
+		// WNC: Show type with NLA_F_NESTED flag if present
+		typeStr := fmt.Sprintf("%d", attrType)
+		if attrType&0x8000 != 0 {
+			typeStr = fmt.Sprintf("%d|NLA_F_NESTED (actual=%d)", attrType, attrType&0x7FFF)
+		}
+
+		dump += fmt.Sprintf("%s%s  [attr %d] type=%s len=%d offset=%d\n",
+			prefix, indent, attrIndex, typeStr, attrLen, offset)
+
+		// WNC: For nested attributes, recurse
+		if attrType&0x8000 != 0 && attrLen > 4 {
+			dump += parseNetlinkAttrs(buf[offset+4:offset+int(attrLen)], prefix, depth+1)
+		} else if attrLen > 4 {
+			// WNC: Show value for simple attributes
+			valueLen := int(attrLen) - 4
+			if valueLen <= 16 {
+				value := buf[offset+4 : offset+int(attrLen)]
+				dump += fmt.Sprintf("%s%s    value: %v (hex: %x)\n",
+					prefix, indent, value, value)
+			}
+		}
+
+		// WNC: Move to next attribute (with 4-byte alignment)
+		alignedLen := (int(attrLen) + 3) & ^3
+		offset += alignedLen
+		attrIndex++
+	}
+
+	return dump
+}
+
 func (g *Gtp5g) CreatePDR(lSeid uint64, req *ie.IE) error {
 	var pdrid uint64
 	var attrs []nl.Attr
+	// WNC: Variables for detailed logging
+	var precedence uint32
+	var farID, qerID, urrID uint32
+	var srcIntf uint8
+	var fteidTEID uint32
+	var fteidIPv4, fteidIPv6, ueIPv4, ueIPv6 net.IP
+	var flowDescs []string
 
 	ies, err := req.CreatePDR()
 	if err != nil {
@@ -521,6 +702,7 @@ func (g *Gtp5g) CreatePDR(lSeid uint64, req *ie.IE) error {
 			if err != nil {
 				break
 			}
+			precedence = v // WNC: Capture for logging
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDR_PRECEDENCE,
 				Value: nl.AttrU32(v),
@@ -535,6 +717,41 @@ func (g *Gtp5g) CreatePDR(lSeid uint64, req *ie.IE) error {
 					Type:  gtp5gnl.PDR_PDI,
 					Value: v,
 				})
+			}
+			// WNC: Extract PDI details for logging
+			pdiIEs, _ := i.PDI()
+			for _, pdiIE := range pdiIEs {
+				switch pdiIE.Type {
+				case ie.SourceInterface:
+					if si, err := pdiIE.SourceInterface(); err == nil {
+						srcIntf = si
+					}
+				case ie.FTEID:
+					if fteid, err := pdiIE.FTEID(); err == nil {
+						fteidTEID = fteid.TEID
+						if len(fteid.IPv4Address) > 0 {
+							fteidIPv4 = net.IP(fteid.IPv4Address)
+						}
+						if len(fteid.IPv6Address) > 0 {
+							fteidIPv6 = net.IP(fteid.IPv6Address)
+						}
+					}
+				case ie.UEIPAddress:
+					if ueIP, err := pdiIE.UEIPAddress(); err == nil {
+						if len(ueIP.IPv4Address) > 0 {
+							ueIPv4 = net.IP(ueIP.IPv4Address)
+						}
+						if len(ueIP.IPv6Address) > 0 {
+							ueIPv6 = net.IP(ueIP.IPv6Address)
+						}
+					}
+				case ie.SDFFilter:
+					if sdf, err := pdiIE.SDFFilter(); err == nil {
+						if sdf.FlowDescription != "" {
+							flowDescs = append(flowDescs, sdf.FlowDescription)
+						}
+					}
+				}
 			}
 		case ie.OuterHeaderRemoval:
 			v, err := i.OuterHeaderRemovalDescription()
@@ -551,6 +768,7 @@ func (g *Gtp5g) CreatePDR(lSeid uint64, req *ie.IE) error {
 			if err != nil {
 				break
 			}
+			farID = v // WNC: Capture for logging
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDR_FAR_ID,
 				Value: nl.AttrU32(v),
@@ -560,6 +778,7 @@ func (g *Gtp5g) CreatePDR(lSeid uint64, req *ie.IE) error {
 			if err != nil {
 				break
 			}
+			qerID = v // WNC: Capture for logging
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDR_QER_ID,
 				Value: nl.AttrU32(v),
@@ -569,6 +788,7 @@ func (g *Gtp5g) CreatePDR(lSeid uint64, req *ie.IE) error {
 			if err != nil {
 				break
 			}
+			urrID = v // WNC: Capture for logging
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDR_URR_ID,
 				Value: nl.AttrU32(v),
@@ -590,12 +810,42 @@ func (g *Gtp5g) CreatePDR(lSeid uint64, req *ie.IE) error {
 	})
 
 	oid := gtp5gnl.OID{lSeid, pdrid}
-	return gtp5gnl.CreatePDROID(g.client, g.link.link, oid, attrs)
+
+	// WNC: Log PDR creation request details before kernel call
+	logger.WncTracef("WNC: CreatePDR request - SEID: 0x%x, PDR_ID: %d, Precedence: %d, SrcIntf: %d, FAR_ID: %d, QER_ID: %d, URR_ID: %d",
+		lSeid, pdrid, precedence, srcIntf, farID, qerID, urrID)
+	if fteidIPv4 != nil || fteidIPv6 != nil {
+		logger.WncTracef("WNC: CreatePDR F-TEID - TEID: 0x%x, IPv4: %v, IPv6: %v", fteidTEID, fteidIPv4, fteidIPv6)
+	}
+	if ueIPv4 != nil || ueIPv6 != nil {
+		logger.WncTracef("WNC: CreatePDR UE IP - IPv4: %v, IPv6: %v", ueIPv4, ueIPv6)
+	}
+	if len(flowDescs) > 0 {
+		logger.WncTracef("WNC: CreatePDR Flow Descriptions: %v", flowDescs)
+	}
+
+	err = gtp5gnl.CreatePDROID(g.client, g.link.link, oid, attrs)
+	if err != nil {
+		// WNC: Log detailed error information
+		g.log.Errorf("WNC: CreatePDR FAILED - SEID: 0x%x, PDR_ID: %d, Error: %v", lSeid, pdrid, err)
+		logger.WncTracef("WNC: CreatePDR failure context - Precedence: %d, SrcIntf: %d, FAR_ID: %d, F-TEID: 0x%x/%v/%v, UE_IP: %v/%v",
+			precedence, srcIntf, farID, fteidTEID, fteidIPv4, fteidIPv6, ueIPv4, ueIPv6)
+		// WNC: Dump complete netlink request (with headers) for kernel correlation
+		logger.WncTracef("%s", dumpPDRNetlinkRequest(g.client, g.link.link, oid, attrs, false, "WNC:"))
+	}
+	return err
 }
 
 func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 	var pdrid uint64
 	var attrs []nl.Attr
+	// WNC: Variables for detailed logging
+	var precedence uint32
+	var farID, qerID, urrID uint32
+	var srcIntf uint8
+	var fteidTEID uint32
+	var fteidIPv4, fteidIPv6, ueIPv4, ueIPv6 net.IP
+	var flowDescs []string
 
 	ies, err := req.UpdatePDR()
 	if err != nil {
@@ -615,6 +865,7 @@ func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 			if err != nil {
 				break
 			}
+			precedence = v // WNC: Capture for logging
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDR_PRECEDENCE,
 				Value: nl.AttrU32(v),
@@ -629,6 +880,41 @@ func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 					Type:  gtp5gnl.PDR_PDI,
 					Value: v,
 				})
+			}
+			// WNC: Extract PDI details for logging
+			pdiIEs, _ := i.PDI()
+			for _, pdiIE := range pdiIEs {
+				switch pdiIE.Type {
+				case ie.SourceInterface:
+					if si, err := pdiIE.SourceInterface(); err == nil {
+						srcIntf = si
+					}
+				case ie.FTEID:
+					if fteid, err := pdiIE.FTEID(); err == nil {
+						fteidTEID = fteid.TEID
+						if len(fteid.IPv4Address) > 0 {
+							fteidIPv4 = net.IP(fteid.IPv4Address)
+						}
+						if len(fteid.IPv6Address) > 0 {
+							fteidIPv6 = net.IP(fteid.IPv6Address)
+						}
+					}
+				case ie.UEIPAddress:
+					if ueIP, err := pdiIE.UEIPAddress(); err == nil {
+						if len(ueIP.IPv4Address) > 0 {
+							ueIPv4 = net.IP(ueIP.IPv4Address)
+						}
+						if len(ueIP.IPv6Address) > 0 {
+							ueIPv6 = net.IP(ueIP.IPv6Address)
+						}
+					}
+				case ie.SDFFilter:
+					if sdf, err := pdiIE.SDFFilter(); err == nil {
+						if sdf.FlowDescription != "" {
+							flowDescs = append(flowDescs, sdf.FlowDescription)
+						}
+					}
+				}
 			}
 		case ie.OuterHeaderRemoval:
 			v, err := i.OuterHeaderRemovalDescription()
@@ -645,6 +931,7 @@ func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 			if err != nil {
 				break
 			}
+			farID = v // WNC: Capture for logging
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDR_FAR_ID,
 				Value: nl.AttrU32(v),
@@ -654,6 +941,7 @@ func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 			if err != nil {
 				break
 			}
+			qerID = v // WNC: Capture for logging
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDR_QER_ID,
 				Value: nl.AttrU32(v),
@@ -663,6 +951,7 @@ func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 			if err != nil {
 				break
 			}
+			urrID = v // WNC: Capture for logging
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDR_URR_ID,
 				Value: nl.AttrU32(v),
@@ -671,7 +960,30 @@ func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, pdrid}
-	return gtp5gnl.UpdatePDROID(g.client, g.link.link, oid, attrs)
+
+	// WNC: Log PDR update request details before kernel call
+	logger.WncTracef("WNC: UpdatePDR request - SEID: 0x%x, PDR_ID: %d, Precedence: %d, SrcIntf: %d, FAR_ID: %d, QER_ID: %d, URR_ID: %d",
+		lSeid, pdrid, precedence, srcIntf, farID, qerID, urrID)
+	if fteidIPv4 != nil || fteidIPv6 != nil {
+		logger.WncTracef("WNC: UpdatePDR F-TEID - TEID: 0x%x, IPv4: %v, IPv6: %v", fteidTEID, fteidIPv4, fteidIPv6)
+	}
+	if ueIPv4 != nil || ueIPv6 != nil {
+		logger.WncTracef("WNC: UpdatePDR UE IP - IPv4: %v, IPv6: %v", ueIPv4, ueIPv6)
+	}
+	if len(flowDescs) > 0 {
+		logger.WncTracef("WNC: UpdatePDR Flow Descriptions: %v", flowDescs)
+	}
+
+	err = gtp5gnl.UpdatePDROID(g.client, g.link.link, oid, attrs)
+	if err != nil {
+		// WNC: Log detailed error information
+		g.log.Errorf("WNC: UpdatePDR FAILED - SEID: 0x%x, PDR_ID: %d, Error: %v", lSeid, pdrid, err)
+		logger.WncTracef("WNC: UpdatePDR failure context - Precedence: %d, SrcIntf: %d, FAR_ID: %d, F-TEID: 0x%x/%v/%v, UE_IP: %v/%v",
+			precedence, srcIntf, farID, fteidTEID, fteidIPv4, fteidIPv6, ueIPv4, ueIPv6)
+		// WNC: Dump complete netlink request (with headers) for kernel correlation
+		logger.WncTracef("%s", dumpPDRNetlinkRequest(g.client, g.link.link, oid, attrs, true, "WNC:"))
+	}
+	return err
 }
 
 func (g *Gtp5g) RemovePDR(lSeid uint64, req *ie.IE) error {
@@ -1642,37 +1954,24 @@ func (g *Gtp5g) queryMultiURR(lSeidUrridsMap map[uint64][]uint32, ps bool) (map[
 		c = g.psClient
 	}
 
-	// Note: the max size of netlink msg is 16k,
-	//       the number of reports from gtp5g is limited
-	//       depending on the size of report
-	queryNum := 0
-	queryNumOnce := gtp5gnl.MaxNetlinkUsageReportNum()
+	// WNC: Build complete OID list - let GetMultiReportsOID handle chunking internally
+	// WNC: The byte-aware chunker in getMultiReportsOIDChunk will determine optimal batch sizes
+	// WNC: based on actual netlink payload budget, not a fixed 64-URR limit
 	for seid, urrIds := range lSeidUrridsMap {
 		for _, urrId := range urrIds {
 			oids = append(oids, gtp5gnl.OID{seid, uint64(urrId)})
-			queryNum++
-
-			if queryNum >= queryNumOnce {
-				rs, err := gtp5gnl.GetMultiReportsOID(c, g.link.link, oids)
-				if err != nil {
-					return nil, errors.Wrapf(err, "queryMultiURR[%+v]", lSeidUrridsMap)
-				}
-
-				g.log.Tracef("Reports number in one netlink request: %+v", len(rs))
-				reports = append(reports, rs...)
-				oids = oids[:0]
-				queryNum = 0
-			}
 		}
 	}
 
 	if len(oids) > 0 {
+		// WNC: Send all OIDs in one call - internal chunking handles message size limits
+		g.log.Debugf("WNC: Requesting reports for %d URRs (byte-aware chunking enabled)", len(oids))
 		rs, err := gtp5gnl.GetMultiReportsOID(c, g.link.link, oids)
 		if err != nil {
 			return nil, errors.Wrapf(err, "queryMultiURR[%+v]", lSeidUrridsMap)
 		}
 
-		g.log.Tracef("Reports number in one netlink request: %+v", len(rs))
+		g.log.Tracef("WNC: Reports received: %+v URRs", len(rs))
 		reports = append(reports, rs...)
 	}
 

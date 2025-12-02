@@ -40,6 +40,13 @@ func (u *UpfApp) Config() *factory.Config {
 }
 
 func (a *UpfApp) SetLogLevel(level string) {
+	// WNC: Handle custom wnc_trace level before calling logrus.ParseLevel
+	if level == "wnc_trace" {
+		logger.MainLog.Infof("Log level is set to [%s] (WNC trace enabled)", level)
+		logger.SetLevel(level)
+		return
+	}
+
 	lvl, err := logrus.ParseLevel(level)
 	if err != nil {
 		logger.MainLog.Warnf("Log level [%s] is invalid", level)
