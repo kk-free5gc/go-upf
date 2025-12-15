@@ -30,23 +30,26 @@ import (
 const (
 	expectedMinGtp5gVersion string = "0.9.5"
 	expectedMaxGtp5gVersion string = "0.10.0"
+	// WNC: Event ID for Router Solicitation monitoring (3GPP TS 29.244 Section 8.2.133)
+	// Defined locally to avoid cross-package dependency on SMF internal context
+	eventIDRouterSolicitation uint32 = 26
 )
 
 // WNC: Native byte order for netlink TLV serialization
 var native binary.ByteOrder = gtp5gnl.NativeEndian()
 
 type Gtp5g struct {
-	mux      *nl.Mux
-	link     *Gtp5gLink
-	conn     *nl.Conn
-	psConn   *nl.Conn
-	client   *gtp5gnl.Client
-	psClient *gtp5gnl.Client
-	bsnl     *buffnetlink.Server
-	ps       *perio.Server
-	log      *logrus.Entry
-	version  string // WNC: Store gtp5g version for IPv6 feature detection
-	ipv6Supported bool // WNC: Runtime IPv6 support flag from kernel module
+	mux           *nl.Mux
+	link          *Gtp5gLink
+	conn          *nl.Conn
+	psConn        *nl.Conn
+	client        *gtp5gnl.Client
+	psClient      *gtp5gnl.Client
+	bsnl          *buffnetlink.Server
+	ps            *perio.Server
+	log           *logrus.Entry
+	version       string // WNC: Store gtp5g version for IPv6 feature detection
+	ipv6Supported bool   // WNC: Runtime IPv6 support flag from kernel module
 }
 
 func OpenGtp5g(wg *sync.WaitGroup, addr string, mtu uint32) (*Gtp5g, error) {
@@ -229,17 +232,79 @@ func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool, ueIPv4 net.IP, ueIPv6 net
 		fd.SrcPorts, fd.DstPorts = fd.DstPorts, fd.SrcPorts
 	}
 
-	// WNC: Detect if addresses are IPv6
-	isIPv6 := false
-	if fd.Src != nil && fd.Src.IP != nil && fd.Src.IP.To4() == nil {
-		isIPv6 = true
-	}
-	if fd.Dst != nil && fd.Dst.IP != nil && fd.Dst.IP.To4() == nil {
-		isIPv6 = true
+	// WNC: Track whether the flow description explicitly contains IPv4 or IPv6 addresses
+	// This is critical to prevent adding IPv4 attributes to IPv6-only flow descriptions
+	// We check the ORIGINAL parsed addresses from the PFCP flow string, not runtime state
+	var srcIPv4Set, dstIPv4Set bool
+	var srcIPv6Set, dstIPv6Set bool
+	var srcIsWildcard, dstIsWildcard bool
+
+	// Check source address from flow description
+	if fd.Src != nil && fd.Src.IP != nil {
+		// Detect if this is a wildcard (0.0.0.0/0 or ::/0)
+		srcIsWildcard = fd.Src.IP.IsUnspecified() || fd.Src.IP.Equal(net.IPv4zero) || fd.Src.IP.Equal(net.IPv6zero)
+
+		if !srcIsWildcard {
+			// Non-wildcard: track whether it's IPv4 or IPv6
+			if fd.Src.IP.To4() != nil && len(fd.Src.IP) == net.IPv4len {
+				srcIPv4Set = true
+			} else if len(fd.Src.IP) == net.IPv6len {
+				srcIPv6Set = true
+			}
+		} else {
+			// Wildcard: determine IPv4 vs IPv6 based on IP length
+			// net.IPv4zero has length 4, net.IPv6zero has length 16
+			if len(fd.Src.IP) == net.IPv4len || fd.Src.IP.Equal(net.IPv4zero) {
+				srcIPv4Set = true
+			} else if len(fd.Src.IP) == net.IPv6len || fd.Src.IP.Equal(net.IPv6zero) {
+				srcIPv6Set = true
+			}
+		}
 	}
 
-	// WNC: Check IPv6 support if IPv6 addresses detected
-	if isIPv6 && !g.SupportsIPv6() {
+	// Check destination address from flow description
+	if fd.Dst != nil && fd.Dst.IP != nil {
+		// Detect if this is a wildcard (0.0.0.0/0 or ::/0)
+		dstIsWildcard = fd.Dst.IP.IsUnspecified() || fd.Dst.IP.Equal(net.IPv4zero) || fd.Dst.IP.Equal(net.IPv6zero)
+
+		if !dstIsWildcard {
+			// Non-wildcard: track whether it's IPv4 or IPv6
+			if fd.Dst.IP.To4() != nil && len(fd.Dst.IP) == net.IPv4len {
+				dstIPv4Set = true
+			} else if len(fd.Dst.IP) == net.IPv6len {
+				dstIPv6Set = true
+			}
+		} else {
+			// Wildcard: determine IPv4 vs IPv6 based on IP length
+			if len(fd.Dst.IP) == net.IPv4len || fd.Dst.IP.Equal(net.IPv4zero) {
+				dstIPv4Set = true
+			} else if len(fd.Dst.IP) == net.IPv6len || fd.Dst.IP.Equal(net.IPv6zero) {
+				dstIPv6Set = true
+			}
+		}
+	}
+
+	// WNC: Detect if this is a wildcard flow description (contains "any" or "assigned")
+	isWildcardFlow := srcIsWildcard || dstIsWildcard
+
+	// WNC: Detect if the flow description uses IPv4 wildcard (0.0.0.0/0)
+	// Only these should trigger dual-stack selector emission, NOT IPv6-only flows
+	hasIPv4Wildcard := (srcIPv4Set && srcIsWildcard) || (dstIPv4Set && dstIsWildcard)
+
+	// WNC: Detect dual-stack scenario: UE has both IPs AND flow uses IPv4 wildcard
+	// Only emit dual selectors for IPv4 wildcard catch-all PDRs, not for IPv6-specific rules
+	hasBothIPs := (ueIPv4 != nil && len(ueIPv4) > 0) && (ueIPv6 != nil && len(ueIPv6) > 0) && hasIPv4Wildcard
+	hasIPv6 := (ueIPv6 != nil && len(ueIPv6) > 0)
+
+	// WNC: Detect if the flow description itself contains IPv6 addresses (from explicit PCF rules)
+	fdHasIPv6 := srcIPv6Set || dstIPv6Set
+
+	// WNC: Log flow descriptor analysis for debugging
+	g.log.Infof("WNC: Flow descriptor analysis - srcIPv4Set=%v, dstIPv4Set=%v, srcIPv6Set=%v, dstIPv6Set=%v, isWildcard=%v, hasIPv4Wildcard=%v, hasBothIPs=%v",
+		srcIPv4Set, dstIPv4Set, srcIPv6Set, dstIPv6Set, isWildcardFlow, hasIPv4Wildcard, hasBothIPs)
+
+	// WNC: Check IPv6 support if needed
+	if (hasIPv6 || fdHasIPv6) && !g.SupportsIPv6() {
 		return nil, fmt.Errorf("WNC: IPv6 SDF filter but gtp5g version %s lacks IPv6 support", g.version)
 	}
 
@@ -271,9 +336,11 @@ func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool, ueIPv4 net.IP, ueIPv6 net
 		Value: nl.AttrU8(fd.Proto),
 	})
 
-	// WNC: Add source address (IPv4 or IPv6)
+	// WNC: Add source address - use tracked flags instead of runtime IP checks
+	// This prevents IPv4 attributes from being added to IPv6-only flow descriptions
 	if fd.Src != nil {
-		if isIPv6 {
+		if srcIPv6Set {
+			// IPv6 source address (from explicit PCF rule or IPv6-only session)
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_IPV6,
 				Value: nl.AttrBytes(fd.Src.IP.To16()),
@@ -282,8 +349,9 @@ func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool, ueIPv4 net.IP, ueIPv6 net
 				Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_IPV6_MASK,
 				Value: nl.AttrBytes(fd.Src.Mask),
 			})
-			g.log.Infof("WNC: Flow descriptor with IPv6 source: %v", fd.Src)
-		} else {
+			g.log.Infof("WNC: Flow descriptor with IPv6 source: %v (srcIPv6Set=true)", fd.Src)
+		} else if srcIPv4Set {
+			// IPv4 source address
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_IPV4,
 				Value: nl.AttrBytes(fd.Src.IP.To4()),
@@ -292,12 +360,34 @@ func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool, ueIPv4 net.IP, ueIPv6 net
 				Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_MASK,
 				Value: nl.AttrBytes(fd.Src.Mask),
 			})
+			g.log.Infof("WNC: Flow descriptor with IPv4 source: %v (srcIPv4Set=true)", fd.Src)
+
+			// WNC: For dual-stack IPv4 WILDCARD flows only, ALSO emit IPv6 wildcard
+			// This allows both IPv4 and IPv6 packets to match the catch-all PDR
+			// hasBothIPs is only true when hasIPv4Wildcard is true, so this is safe
+			g.log.Infof("WNC: Flow descriptor IPv4 attrs emitted=%v (hasBothIPs=%v, hasIPv4Wildcard=%v)",
+				true, hasBothIPs, hasIPv4Wildcard)
+			if hasBothIPs {
+				ipv6Wildcard := net.IPv6zero
+				ipv6Mask := net.CIDRMask(0, 128)
+				attrs = append(attrs, nl.Attr{
+					Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_IPV6,
+					Value: nl.AttrBytes(ipv6Wildcard.To16()),
+				})
+				attrs = append(attrs, nl.Attr{
+					Type:  gtp5gnl.FLOW_DESCRIPTION_SRC_IPV6_MASK,
+					Value: nl.AttrBytes(ipv6Mask),
+				})
+				g.log.Infof("WNC: Dual-stack IPv4 wildcard - also added IPv6 source wildcard: ::/0")
+			}
 		}
 	}
 
-	// WNC: Add destination address (IPv4 or IPv6)
+	// WNC: Add destination address - use tracked flags instead of runtime IP checks
+	// This prevents IPv4 attributes from being added to IPv6-only flow descriptions
 	if fd.Dst != nil {
-		if isIPv6 {
+		if dstIPv6Set {
+			// IPv6 destination address (from explicit PCF rule or IPv6-only session)
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_IPV6,
 				Value: nl.AttrBytes(fd.Dst.IP.To16()),
@@ -306,8 +396,9 @@ func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool, ueIPv4 net.IP, ueIPv6 net
 				Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_IPV6_MASK,
 				Value: nl.AttrBytes(fd.Dst.Mask),
 			})
-			g.log.Infof("WNC: Flow descriptor with IPv6 destination: %v", fd.Dst)
-		} else {
+			g.log.Infof("WNC: Flow descriptor with IPv6 destination: %v (dstIPv6Set=true)", fd.Dst)
+		} else if dstIPv4Set {
+			// IPv4 destination address
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_IPV4,
 				Value: nl.AttrBytes(fd.Dst.IP.To4()),
@@ -316,6 +407,24 @@ func (g *Gtp5g) newFlowDesc(s string, swapSrcDst bool, ueIPv4 net.IP, ueIPv6 net
 				Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_MASK,
 				Value: nl.AttrBytes(fd.Dst.Mask),
 			})
+			g.log.Infof("WNC: Flow descriptor with IPv4 destination: %v (dstIPv4Set=true)", fd.Dst)
+
+			// WNC: For dual-stack IPv4 WILDCARD flows only, ALSO emit IPv6 wildcard
+			// This allows both IPv4 and IPv6 packets to match the catch-all PDR
+			// hasBothIPs is only true when hasIPv4Wildcard is true, so this is safe
+			if hasBothIPs {
+				ipv6Wildcard := net.IPv6zero
+				ipv6Mask := net.CIDRMask(0, 128)
+				attrs = append(attrs, nl.Attr{
+					Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_IPV6,
+					Value: nl.AttrBytes(ipv6Wildcard.To16()),
+				})
+				attrs = append(attrs, nl.Attr{
+					Type:  gtp5gnl.FLOW_DESCRIPTION_DEST_IPV6_MASK,
+					Value: nl.AttrBytes(ipv6Mask),
+				})
+				g.log.Infof("WNC: Dual-stack IPv4 wildcard - also added IPv6 destination wildcard: ::/0")
+			}
 		}
 	}
 
@@ -438,7 +547,7 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 			if err != nil {
 				break
 			}
-			
+
 			// Start F-TEID attribute list
 			fteidAttrs := nl.AttrList{
 				{
@@ -446,7 +555,7 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 					Value: nl.AttrU32(v.TEID),
 				},
 			}
-			
+
 			// WNC: Handle IPv4 GTP-U endpoint
 			if len(v.IPv4Address) > 0 {
 				fteidAttrs = append(fteidAttrs, nl.Attr{
@@ -454,7 +563,7 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 					Value: nl.AttrBytes(v.IPv4Address),
 				})
 			}
-			
+
 			// WNC: Handle IPv6 GTP-U endpoint (NEW)
 			if len(v.IPv6Address) > 0 {
 				if g.SupportsIPv6() {
@@ -467,7 +576,7 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 					g.log.Warnf("WNC: F-TEID IPv6 address present but gtp5g version %s does not support IPv6", g.version)
 				}
 			}
-			
+
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.PDI_F_TEID,
 				Value: fteidAttrs,
@@ -478,7 +587,7 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 			if err != nil {
 				break
 			}
-			
+
 			// WNC: Handle IPv4 UE address
 			if len(v.IPv4Address) > 0 {
 				attrs = append(attrs, nl.Attr{
@@ -488,7 +597,7 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 				// WNC: Capture for flow description fallback
 				ueIPv4 = net.IP(v.IPv4Address)
 			}
-			
+
 			// WNC: Handle IPv6 UE address (NEW)
 			if len(v.IPv6Address) > 0 {
 				if g.SupportsIPv6() {
@@ -506,6 +615,18 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 		case ie.SDFFilter:
 			sdfIEs = append(sdfIEs, x)
 		case ie.ApplicationID:
+			// WNC: Handle ApplicationID for RS monitoring
+			appID, err := x.ApplicationID()
+			if err != nil {
+				break
+			}
+			if len(appID) > 0 {
+				attrs = append(attrs, nl.Attr{
+					Type:  gtp5gnl.PDI_APP_ID,
+					Value: nl.AttrString(string(appID)),
+				})
+				g.log.Infof("WNC: PDI ApplicationID set to: %s", string(appID))
+			}
 		}
 	}
 
@@ -1543,28 +1664,30 @@ func (g *Gtp5g) newVolumeQuota(i *ie.IE) (nl.AttrList, error) {
 	return attrs, nil
 }
 
-func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
-	var urrid uint32
+// buildUrrAttrs extracts URR attributes from PFCP IEs and builds netlink attribute list.
+// This helper consolidates the attribute-building logic for both CreateURR and UpdateURR,
+// ensuring consistent handling of EVETH-triggered RS monitoring metadata.
+//
+// Returns:
+//   - attrs: netlink attribute list ready for kernel submission
+//   - rptTrig: parsed reporting trigger flags
+//   - urrid: URR ID extracted from IEs
+//   - measurePeriod: measurement period (0 if not present)
+//   - err: any parsing error encountered
+func (g *Gtp5g) buildUrrAttrs(ies []*ie.IE) (attrs []nl.Attr, rptTrig report.ReportingTrigger, urrid uint32, measurePeriod time.Duration, err error) {
 	var measureMethod uint8
-	var rptTrig report.ReportingTrigger
-	var measurePeriod time.Duration
-	var attrs []nl.Attr
 
-	ies, err := req.CreateURR()
-	if err != nil {
-		return err
-	}
 	for _, i := range ies {
 		switch i.Type {
 		case ie.URRID:
 			urrid, err = i.URRID()
 			if err != nil {
-				return err
+				return
 			}
 		case ie.MeasurementMethod:
 			measureMethod, err = i.MeasurementMethod()
 			if err != nil {
-				return err
+				return
 			}
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.URR_MEASUREMENT_METHOD,
@@ -1574,23 +1697,48 @@ func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
 			var v []byte
 			v, err = i.ReportingTriggers()
 			if err != nil {
-				return err
+				return
 			}
 			err = rptTrig.Unmarshal(v)
 			if err != nil {
-				return err
+				return
 			}
+			// WNC: Log PFCP ReportingTriggers after unmarshaling from PFCP IE
+			g.log.Infof("WNC: URR %d PFCP ReportingTriggers flags=0x%X Eveth=%v (from PFCP IE)",
+				urrid, rptTrig.Flags, rptTrig.EVETH())
+
+			// WNC: Marshal ReportingTriggers to proper PFCP IE format (TS 29.244)
+			payload := rptTrig.MarshalReportingTriggersIE()
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.URR_REPORTING_TRIGGER,
-				Value: nl.AttrU32(rptTrig.Flags),
+				Value: nl.AttrBytes(payload),
 			})
+
+			// WNC: Log the PFCP octets being sent to kernel via netlink CreateURR
+			g.log.Infof("WNC: URR %d PFCP ReportingTriggers octets=%02x%02x (expect oct6 bit 0x10 for Eveth) Eveth=%v",
+				urrid, payload[0], payload[1], rptTrig.EVETH())
+
+			// WNC: If EVETH (Event Threshold) trigger is set, add RS monitoring event metadata
+			if rptTrig.EVETH() {
+				attrs = append(attrs, nl.Attr{
+					Type:  gtp5gnl.URR_EVENT_ID,
+					Value: nl.AttrU32(eventIDRouterSolicitation), // 26
+				})
+				attrs = append(attrs, nl.Attr{
+					Type:  gtp5gnl.URR_EVENT_THRESHOLD,
+					Value: nl.AttrU32(1), // trigger on first RS
+				})
+				g.log.Infof("WNC: URR %d tagged for RS monitoring (EventID=%d, threshold=%d)", urrid,
+					eventIDRouterSolicitation, 1)
+			}
 		case ie.MeasurementPeriod:
 			measurePeriod, err = i.MeasurementPeriod()
 			if err != nil {
-				return err
+				return
 			}
 			if measurePeriod <= 0 {
-				return errors.New("invalid measurement period")
+				err = errors.New("invalid measurement period")
+				return
 			}
 			// TODO: convert time.Duration -> ?
 			attrs = append(attrs, nl.Attr{
@@ -1600,14 +1748,15 @@ func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
 		case ie.MeasurementInformation:
 			v, err := i.MeasurementInformation()
 			if err != nil {
-				return err
+				return attrs, rptTrig, urrid, measurePeriod, err
 			}
 			attrs = append(attrs, nl.Attr{
 				Type:  gtp5gnl.URR_MEASUREMENT_INFO,
-				Value: nl.AttrU64(v),
+				Value: nl.AttrU64(uint64(v)),
 			})
 		case ie.VolumeThreshold:
-			v, err := g.newVolumeThreshold(i)
+			var v nl.AttrList
+			v, err = g.newVolumeThreshold(i)
 			if err != nil {
 				break
 			}
@@ -1616,7 +1765,8 @@ func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
 				Value: v,
 			})
 		case ie.VolumeQuota:
-			v, err := g.newVolumeQuota(i)
+			var v nl.AttrList
+			v, err = g.newVolumeQuota(i)
 			if err != nil {
 				break
 			}
@@ -1624,7 +1774,23 @@ func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
 				Type:  gtp5gnl.URR_VOLUME_QUOTA,
 				Value: v,
 			})
+			// WNC: EventInformation IE removed - we rely on ApplicationID tagging instead
 		}
+	}
+
+	return attrs, rptTrig, urrid, measurePeriod, nil
+}
+
+func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
+	ies, err := req.CreateURR()
+	if err != nil {
+		return err
+	}
+
+	// WNC: Use helper to build URR attributes with EVETH RS monitoring support
+	attrs, rptTrig, urrid, measurePeriod, err := g.buildUrrAttrs(ies)
+	if err != nil {
+		return err
 	}
 
 	if rptTrig.PERIO() {
@@ -1639,88 +1805,22 @@ func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
 }
 
 func (g *Gtp5g) UpdateURR(lSeid uint64, req *ie.IE) ([]report.USAReport, error) {
-	var urrid uint64
-	var attrs []nl.Attr
 	var usars []report.USAReport
 
 	ies, err := req.UpdateURR()
 	if err != nil {
 		return nil, err
 	}
-	for _, i := range ies {
-		switch i.Type {
-		case ie.URRID:
-			v, err1 := i.URRID()
-			if err1 != nil {
-				return nil, err1
-			}
-			urrid = uint64(v)
-		case ie.MeasurementMethod:
-			v, err1 := i.MeasurementMethod()
-			if err1 != nil {
-				return nil, err1
-			}
-			attrs = append(attrs, nl.Attr{
-				Type:  gtp5gnl.URR_MEASUREMENT_METHOD,
-				Value: nl.AttrU8(v),
-			})
-		case ie.ReportingTriggers:
-			v, err1 := i.ReportingTriggers()
-			if err1 != nil {
-				return nil, err1
-			}
-			var rptTrig report.ReportingTrigger
-			err1 = rptTrig.Unmarshal(v)
-			if err1 != nil {
-				return nil, err1
-			}
-			attrs = append(attrs, nl.Attr{
-				Type:  gtp5gnl.URR_REPORTING_TRIGGER,
-				Value: nl.AttrU32(rptTrig.Flags),
-			})
-		case ie.MeasurementPeriod:
-			v, err1 := i.MeasurementPeriod()
-			if err1 != nil {
-				return nil, err1
-			}
-			// TODO: convert time.Duration -> ?
-			attrs = append(attrs, nl.Attr{
-				Type:  gtp5gnl.URR_MEASUREMENT_PERIOD,
-				Value: nl.AttrU32(v),
-			})
-		case ie.MeasurementInformation:
-			v, err1 := i.MeasurementInformation()
-			if err1 != nil {
-				return nil, err1
-			}
-			attrs = append(attrs, nl.Attr{
-				Type:  gtp5gnl.URR_MEASUREMENT_INFO,
-				Value: nl.AttrU64(v),
-			})
-		case ie.VolumeThreshold:
-			v, err1 := g.newVolumeThreshold(i)
-			if err1 != nil {
-				break
-			}
-			attrs = append(attrs, nl.Attr{
-				Type:  gtp5gnl.URR_VOLUME_THRESHOLD,
-				Value: v,
-			})
-		case ie.VolumeQuota:
-			v, err1 := g.newVolumeQuota(i)
-			if err1 != nil {
-				break
-			}
-			attrs = append(attrs, nl.Attr{
-				Type:  gtp5gnl.URR_VOLUME_QUOTA,
-				Value: v,
-			})
-		}
 
-		// TODO: should apply PERIO updateURR and receive final report from old URR
+	// WNC: Use helper to build URR attributes with EVETH RS monitoring support
+	attrs, _, urrid32, _, err := g.buildUrrAttrs(ies)
+	if err != nil {
+		return nil, err
 	}
 
-	oid := gtp5gnl.OID{lSeid, urrid}
+	// TODO: should apply PERIO updateURR and receive final report from old URR
+
+	oid := gtp5gnl.OID{lSeid, uint64(urrid32)}
 	rs, err := gtp5gnl.UpdateURROID(g.client, g.link.link, oid, attrs)
 	if err != nil {
 		return nil, err

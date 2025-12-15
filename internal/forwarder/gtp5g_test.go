@@ -14,6 +14,7 @@ import (
 	"github.com/wmnsk/go-pfcp/ie"
 
 	"github.com/free5gc/go-gtp5gnl"
+	"github.com/free5gc/go-upf/internal/logger"
 	"github.com/free5gc/go-upf/internal/report"
 	"github.com/free5gc/go-upf/pkg/factory"
 )
@@ -122,6 +123,22 @@ func TestGtp5g_CreateRules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+
+		// WNC: Integration test for EVETH RS monitoring URR
+		rptTrig.Flags = report.RPT_TRIG_EVETH
+		urrRS := ie.NewCreateURR(
+			ie.NewURRID(3),
+			ie.NewMeasurementMethod(0, 0, 1), // EVENT
+			rptTrig.IE(),
+		)
+		err = g.CreateURR(lSeid, urrRS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Note: Full kernel verification would require querying gtp5gnl.GetURR
+		// and checking that Event ID 26 is present, but this requires kernel support.
+		// For now, we verify that CreateURR succeeds without error.
+		g.log.Infof("WNC: Created EVETH URR (ID=3) for RS monitoring integration test")
 
 		pdr := ie.NewCreatePDR(
 			ie.NewPDRID(1),
@@ -472,3 +489,103 @@ func TestNewFlowDesc(t *testing.T) {
 
 // TODO
 // Test on newSdfFilter()
+
+// TestBuildUrrAttrsAddsEventMetadata verifies that buildUrrAttrs correctly adds
+// URR_EVENT_ID and URR_EVENT_THRESHOLD attributes when EVETH trigger is set.
+func TestBuildUrrAttrsAddsEventMetadata(t *testing.T) {
+	// Create a minimal Gtp5g instance for testing (no kernel interaction needed)
+	g := &Gtp5g{
+		log: logger.FwderLog.WithField("test", "buildUrrAttrs"),
+	}
+
+	// Construct PFCP Create URR IE with EVETH trigger set
+	rptTrig := report.ReportingTrigger{
+		Flags: report.RPT_TRIG_EVETH,
+	}
+
+	req := ie.NewCreateURR(
+		ie.NewURRID(99),
+		ie.NewMeasurementMethod(0, 1, 0), // VOLUM
+		rptTrig.IE(),
+	)
+
+	ies, err := req.CreateURR()
+	require.NoError(t, err, "CreateURR should parse successfully")
+
+	// Call the helper function
+	attrs, returnedRptTrig, urrid, _, err := g.buildUrrAttrs(ies)
+	require.NoError(t, err, "buildUrrAttrs should not return error")
+
+	// Assert URR ID is correct
+	assert.Equal(t, uint32(99), urrid, "URR ID should be 99")
+
+	// Assert reporting trigger has EVETH set
+	assert.True(t, returnedRptTrig.EVETH(), "Reporting trigger should have EVETH set")
+
+	// Assert the attr slice contains URR_EVENT_ID with value 26
+	foundEventID := false
+	foundEventThreshold := false
+
+	for _, attr := range attrs {
+		if attr.Type == gtp5gnl.URR_EVENT_ID {
+			foundEventID = true
+			// Extract the uint32 value from nl.AttrU32
+			if attrU32, ok := attr.Value.(nl.AttrU32); ok {
+				assert.Equal(t, uint32(26), uint32(attrU32), "Event ID should be 26 (Router Solicitation)")
+			} else {
+				t.Errorf("URR_EVENT_ID value is not nl.AttrU32, got %T", attr.Value)
+			}
+		}
+		if attr.Type == gtp5gnl.URR_EVENT_THRESHOLD {
+			foundEventThreshold = true
+			// Extract the uint32 value from nl.AttrU32
+			if attrU32, ok := attr.Value.(nl.AttrU32); ok {
+				assert.Equal(t, uint32(1), uint32(attrU32), "Event threshold should be 1")
+			} else {
+				t.Errorf("URR_EVENT_THRESHOLD value is not nl.AttrU32, got %T", attr.Value)
+			}
+		}
+	}
+
+	assert.True(t, foundEventID, "Attrs should contain URR_EVENT_ID")
+	assert.True(t, foundEventThreshold, "Attrs should contain URR_EVENT_THRESHOLD")
+}
+
+// TestBuildUrrAttrsSkipsEventMetadataWhenEvethAbsent verifies that buildUrrAttrs
+// does NOT add event metadata attributes when EVETH trigger is not set.
+func TestBuildUrrAttrsSkipsEventMetadataWhenEvethAbsent(t *testing.T) {
+	// Create a minimal Gtp5g instance for testing
+	g := &Gtp5g{
+		log: logger.FwderLog.WithField("test", "buildUrrAttrs"),
+	}
+
+	// Construct PFCP Create URR IE with START trigger (no EVETH)
+	rptTrig := report.ReportingTrigger{
+		Flags: report.RPT_TRIG_START,
+	}
+
+	req := ie.NewCreateURR(
+		ie.NewURRID(100),
+		ie.NewMeasurementMethod(0, 1, 0), // VOLUM
+		rptTrig.IE(),
+	)
+
+	ies, err := req.CreateURR()
+	require.NoError(t, err, "CreateURR should parse successfully")
+
+	// Call the helper function
+	attrs, returnedRptTrig, urrid, _, err := g.buildUrrAttrs(ies)
+	require.NoError(t, err, "buildUrrAttrs should not return error")
+
+	// Assert URR ID is correct
+	assert.Equal(t, uint32(100), urrid, "URR ID should be 100")
+
+	// Assert reporting trigger does NOT have EVETH set
+	assert.False(t, returnedRptTrig.EVETH(), "Reporting trigger should NOT have EVETH set")
+
+	// Assert the attr slice does NOT contain URR_EVENT_ID or URR_EVENT_THRESHOLD
+	for _, attr := range attrs {
+		assert.NotEqual(t, gtp5gnl.URR_EVENT_ID, attr.Type, "Attrs should NOT contain URR_EVENT_ID")
+		assert.NotEqual(t, gtp5gnl.URR_EVENT_THRESHOLD, attr.Type, "Attrs should NOT contain URR_EVENT_THRESHOLD")
+	}
+}

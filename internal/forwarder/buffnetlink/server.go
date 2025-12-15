@@ -133,6 +133,8 @@ func (s *Server) ServeMsg(msg *nl.Msg) bool {
 			}
 
 			usar.USARTrigger.SetReportingTrigger(r.USARTrigger)
+			logger.PfcpLog.Infof("WNC: Netlink USAR trigger 0x%08x mapped to PFCP flags 0x%04x (URR=%d, SEID=0x%x)",
+				r.USARTrigger, usar.USARTrigger.Flags, r.URRID, r.SEID)
 
 			usar.VolumMeasure = report.VolumeMeasure{
 				TotalVolume:    r.VolMeasurement.TotalVolume,

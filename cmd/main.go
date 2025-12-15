@@ -54,6 +54,8 @@ func action(cliCtx *cli.Context) error {
 	}
 
 	logger.MainLog.Infoln("UPF version: ", version.GetVersion())
+	// WNC: Print module (go-pfcp) version UPF needed during compile.
+	//logGoPfcpModuleVersion()
 
 	cfg, err := factory.ReadConfig(cliCtx.String("config"))
 	if err != nil {
@@ -80,3 +82,33 @@ func initLogFile(logNfPath []string) error {
 	}
 	return nil
 }
+
+// WNC print go-pfcp version
+/*
+func logGoPfcpModuleVersion() {
+
+	logger.MainLog.Infof("WNC: 25-12-12-15 go-pfcp module")
+
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		logger.MainLog.Warnln("WNC: Unable to read build info for go-pfcp module version")
+		return
+	}
+
+	for _, dep := range info.Deps {
+		if dep.Path != "github.com/wmnsk/go-pfcp" {
+			continue
+		}
+
+		if dep.Replace != nil {
+			logger.MainLog.Infof("WNC: go-pfcp module version: %s (replaced by %s@%s, sum=%s)",
+				dep.Version, dep.Replace.Path, dep.Replace.Version, dep.Sum)
+		} else {
+			logger.MainLog.Infof("WNC: go-pfcp module version: %s (sum=%s)", dep.Version, dep.Sum)
+		}
+		return
+	}
+
+	logger.MainLog.Warnln("WNC: go-pfcp module not found in build info")
+}
+*/

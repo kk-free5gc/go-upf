@@ -6,7 +6,40 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/wmnsk/go-pfcp/ie"
+
+	"github.com/free5gc/go-upf/internal/logger"
 )
+
+/* WNC: What is the difference between USAR_TRIG_* and RPT_TRIG_*
+
+USAR_TRIG_*: kernel/netlink trigger bits coming from gtp5g (32-bit mask).
+RPT_TRIG_*: PFCP “Reporting/Usage Report Trigger” bits as defined by TS 29.244 (24 bits across 2–3 octets).
+
+Where used:
+USAR_TRIG_*: input from the kernel via netlink; never written on the PFCP wire as-is.
+RPT_TRIG_*: used to build PFCP IEs:
+	ReportingTriggers IE (2 octets) via MarshalReportingTriggersIE/IE().
+	UsageReportTrigger IE (3 octets) via UsageReportTrigger.IE().
+
+Conversion:
+UsageReportTrigger.SetReportingTrigger maps each kernel USAR_TRIG_* bit to the correct RPT_TRIG_* bit before serialization.
+
+Bit width and extra flags:
+USAR_TRIG_* is 32-bit and includes kernel-only flags not present in PFCP: IMMER, TERMR, MONIT, TEBUR, EMRRE.
+RPT_TRIG_* fits the PFCP IE (24 bits); those extra kernel-only flags do not exist on the wire.
+
+Bit positions differ:
+Some semantics move between layouts. Example:
+	EVETH is bit 15 in the kernel (USAR_TRIG_*), but maps to:
+		ReportingTriggers IE: octet 6 bit 5.
+		UsageReportTrigger IE: octet 6 bit 8.
+Hence the need to map USAR_TRIG_* → RPT_TRIG_* before packing bytes.
+
+Rule of thumb:
+Read from kernel with USAR_TRIG_*.
+Serialize to PFCP with RPT_TRIG_* (after mapping).
+
+*/
 
 type ReportType int
 
@@ -144,26 +177,46 @@ func (r USAReport) IEsWithinSessDelRsp(
 	return ies
 }
 
-// Reporting Triggers IE bits definition
+// Reporting Triggers IE bits definition (3GPP TS 29.244 Section 8.2.21)
+// WNC: CRITICAL - This is the 3-byte PFCP IE layout, NOT the kernel netlink layout!
+// The kernel (gtp5g/include/report.h) has additional bits (IMMER, TERMR, MONIT, TEBUR, EMRRE)
+// that exist in the 4-byte netlink USAR_TRIGGER but NOT in the 3-byte PFCP Reporting Triggers IE.
+//
+// PFCP IE (3 bytes = 24 bits, TS 29.244):
+//
+//	bit 0-6: PERIO, VOLTH, TIMTH, QUHTI, START, STOPT, DROTH
+//	bit 7-11: VOLQU, TIMQU, LIUSA, (reserved), (reserved)
+//	bit 12-15: EVETH, EVEQU, MACAR, ENVCL
+//	bit 16-19: QUVTI, IPMJL, (reserved), (reserved)
+//	bit 20-23: UPINT, (reserved), (reserved), (reserved)
+//
+// Kernel netlink USAR_TRIGGER (4 bytes = 32 bits, gtp5g/include/report.h):
+//
+//	Includes additional bits: IMMER(7), TERMR(11), MONIT(12), TEBUR(17), EMRRE(20)
+//	which shift EVETH from bit 12 (PFCP) to bit 15 (kernel)
 const (
-	RPT_TRIG_PERIO = 1 << iota
-	RPT_TRIG_VOLTH
-	RPT_TRIG_TIMTH
-	RPT_TRIG_QUHTI
-	RPT_TRIG_START
-	RPT_TRIG_STOPT
-	RPT_TRIG_DROTH
-	RPT_TRIG_LIUSA
-	RPT_TRIG_VOLQU
-	RPT_TRIG_TIMQU
-	RPT_TRIG_ENVCL
-	RPT_TRIG_MACAR
-	RPT_TRIG_EVETH
-	RPT_TRIG_EVEQU
-	RPT_TRIG_IPMJL
-	RPT_TRIG_QUVTI
-	RPT_TRIG_REEMR
-	RPT_TRIG_UPINT
+	RPT_TRIG_PERIO = 1 << iota // bit 0
+	RPT_TRIG_VOLTH             // bit 1
+	RPT_TRIG_TIMTH             // bit 2
+	RPT_TRIG_QUHTI             // bit 3
+	RPT_TRIG_START             // bit 4
+	RPT_TRIG_STOPT             // bit 5
+	RPT_TRIG_DROTH             // bit 6
+	RPT_TRIG_VOLQU             // bit 7 (was bit 8 in kernel)
+	RPT_TRIG_TIMQU             // bit 8 (was bit 9 in kernel)
+	RPT_TRIG_LIUSA             // bit 9 (was bit 10 in kernel)
+	_                          // bit 10 - reserved in PFCP IE
+	_                          // bit 11 - reserved in PFCP IE
+	RPT_TRIG_EVETH             // bit 12 - WNC: PFCP IE position (kernel has this at bit 15)
+	RPT_TRIG_EVEQU             // bit 13 (was bit 16 in kernel)
+	RPT_TRIG_MACAR             // bit 14 (same as kernel)
+	RPT_TRIG_ENVCL             // bit 15 (was bit 13 in kernel)
+	RPT_TRIG_QUVTI             // bit 16 (was bit 19 in kernel)
+	RPT_TRIG_IPMJL             // bit 17 (was bit 18 in kernel)
+	_                          // bit 18 - reserved in PFCP IE
+	_                          // bit 19 - reserved in PFCP IE
+	RPT_TRIG_UPINT             // bit 20 (was bit 21 in kernel)
+	// bits 21-23 reserved in PFCP IE
 )
 
 type ReportingTrigger struct {
@@ -185,6 +238,72 @@ func (r *ReportingTrigger) IE() *ie.IE {
 	b := make([]byte, 4)
 	binary.LittleEndian.PutUint32(b, r.Flags)
 	return ie.NewReportingTriggers(b[:3]...)
+}
+
+// WNC: MarshalReportingTriggersIE() serializes ReportingTriggers to PFCP IE format per TS 29.244
+// This is used for CreateURR/UpdateURR messages sent to the kernel
+// ReportingTriggers has a DIFFERENT bit layout than UsageReportTrigger!
+// Eveth is bit 5 of octet 6 (not bit 8 like in UsageReportTrigger)
+func (r *ReportingTrigger) MarshalReportingTriggersIE() []byte {
+	buf := make([]byte, 2) // ReportingTriggers is only 2 octets
+
+	// WNC: Octet 5 - TS 29.244 Table 7.5.2.2-1
+	// bit 8: LIUSA, bit 7: DROTH, bit 6: STOPT, bit 5: START
+	// bit 4: QUHTI, bit 3: TIMTH, bit 2: VOLTH, bit 1: PERIO
+	if r.Flags&RPT_TRIG_LIUSA != 0 {
+		buf[0] |= 0x80
+	}
+	if r.Flags&RPT_TRIG_DROTH != 0 {
+		buf[0] |= 0x40
+	}
+	if r.Flags&RPT_TRIG_STOPT != 0 {
+		buf[0] |= 0x20
+	}
+	if r.Flags&RPT_TRIG_START != 0 {
+		buf[0] |= 0x10
+	}
+	if r.Flags&RPT_TRIG_QUHTI != 0 {
+		buf[0] |= 0x08
+	}
+	if r.Flags&RPT_TRIG_TIMTH != 0 {
+		buf[0] |= 0x04
+	}
+	if r.Flags&RPT_TRIG_VOLTH != 0 {
+		buf[0] |= 0x02
+	}
+	if r.Flags&RPT_TRIG_PERIO != 0 {
+		buf[0] |= 0x01
+	}
+
+	// WNC: Octet 6 - TS 29.244 Table 7.5.2.2-1
+	// bit 8: QUVTI, bit 7: IPMJL, bit 6: EVEQU, bit 5: EVETH
+	// bit 4: MACAR, bit 3: ENVCL, bit 2: TIMQU, bit 1: VOLQU
+	if r.Flags&RPT_TRIG_QUVTI != 0 {
+		buf[1] |= 0x80
+	}
+	if r.Flags&RPT_TRIG_IPMJL != 0 {
+		buf[1] |= 0x40
+	}
+	if r.Flags&RPT_TRIG_EVEQU != 0 {
+		buf[1] |= 0x20
+	}
+	if r.Flags&RPT_TRIG_EVETH != 0 {
+		buf[1] |= 0x10 // WNC: CRITICAL - Eveth is bit 5 of octet 6 for ReportingTriggers
+	}
+	if r.Flags&RPT_TRIG_MACAR != 0 {
+		buf[1] |= 0x08
+	}
+	if r.Flags&RPT_TRIG_ENVCL != 0 {
+		buf[1] |= 0x04
+	}
+	if r.Flags&RPT_TRIG_TIMQU != 0 {
+		buf[1] |= 0x02
+	}
+	if r.Flags&RPT_TRIG_VOLQU != 0 {
+		buf[1] |= 0x01
+	}
+
+	return buf
 }
 
 func (r *ReportingTrigger) PERIO() bool {
@@ -251,15 +370,17 @@ func (r *ReportingTrigger) QUVTI() bool {
 	return r.Flags&RPT_TRIG_QUVTI != 0
 }
 
-func (r *ReportingTrigger) REEMR() bool {
-	return r.Flags&RPT_TRIG_REEMR != 0
-}
-
 func (r *ReportingTrigger) UPINT() bool {
 	return r.Flags&RPT_TRIG_UPINT != 0
 }
 
-// Usage Report Trigger IE bits definition
+/*
+	WNC: Usage Report Trigger IE bits definition
+
+- Purpose
+  - Defines PFCP report types and structures used by the UPF to build Session Report Requests (especially Usage Reports, USAR).
+  - Translates and serializes reporting trigger bits between kernel netlink (USAR_TRIG_*) and PFCP IE layouts.
+*/
 const (
 	USAR_TRIG_PERIO = 1 << iota
 	USAR_TRIG_VOLTH
@@ -289,49 +410,137 @@ type UsageReportTrigger struct {
 	Flags uint32
 }
 
+// WNC: SetReportingTrigger maps kernel USAR_TRIGGER bits to PFCP Reporting Trigger bits
+// CRITICAL: This function translates from kernel netlink layout to PFCP IE layout.
+//
+// Kernel netlink USAR_TRIGGER (4 bytes = 32 bits, gtp5g/include/report.h):
+//
+//	EVETH is at bit 15 (0x00008000)
+//	Includes extra bits: IMMER(7), TERMR(11), MONIT(12), TEBUR(17), EMRRE(20)
+//
+// PFCP Reporting Triggers IE (3 bytes = 24 bits, TS 29.244):
+//
+//	EVETH is at bit 12 (0x1000)
+//	Does NOT include the 5 kernel-specific bits
+//
+// This function receives kernel trigger bits (r) and sets PFCP trigger bits (t.Flags)
 func (t *UsageReportTrigger) SetReportingTrigger(r uint32) {
 	switch r {
-	case RPT_TRIG_PERIO:
-		t.Flags |= USAR_TRIG_PERIO
-	case RPT_TRIG_VOLTH:
-		t.Flags |= USAR_TRIG_VOLTH
-	case RPT_TRIG_TIMTH:
-		t.Flags |= USAR_TRIG_TIMTH
-	case RPT_TRIG_QUHTI:
-		t.Flags |= USAR_TRIG_QUHTI
-	case RPT_TRIG_START:
-		t.Flags |= USAR_TRIG_START
-	case RPT_TRIG_STOPT:
-		t.Flags |= USAR_TRIG_STOPT
-	case RPT_TRIG_DROTH:
-		t.Flags |= USAR_TRIG_DROTH
-	case RPT_TRIG_LIUSA:
-		t.Flags |= USAR_TRIG_LIUSA
-	case RPT_TRIG_VOLQU:
-		t.Flags |= USAR_TRIG_VOLQU
-	case RPT_TRIG_TIMQU:
-		t.Flags |= USAR_TRIG_TIMQU
-	case RPT_TRIG_ENVCL:
-		t.Flags |= USAR_TRIG_ENVCL
-	case RPT_TRIG_MACAR:
-		t.Flags |= USAR_TRIG_MACAR
-	case RPT_TRIG_EVETH:
-		t.Flags |= USAR_TRIG_EVETH
-	case RPT_TRIG_EVEQU:
-		t.Flags |= USAR_TRIG_EVEQU
-	case RPT_TRIG_IPMJL:
-		t.Flags |= USAR_TRIG_IPMJL
-	case RPT_TRIG_QUVTI:
-		t.Flags |= USAR_TRIG_QUVTI
-	case RPT_TRIG_UPINT:
-		t.Flags |= USAR_TRIG_UPINT
+	case USAR_TRIG_PERIO:
+		t.Flags |= RPT_TRIG_PERIO
+	case USAR_TRIG_VOLTH:
+		t.Flags |= RPT_TRIG_VOLTH
+	case USAR_TRIG_TIMTH:
+		t.Flags |= RPT_TRIG_TIMTH
+	case USAR_TRIG_QUHTI:
+		t.Flags |= RPT_TRIG_QUHTI
+	case USAR_TRIG_START:
+		t.Flags |= RPT_TRIG_START
+	case USAR_TRIG_STOPT:
+		t.Flags |= RPT_TRIG_STOPT
+	case USAR_TRIG_DROTH:
+		t.Flags |= RPT_TRIG_DROTH
+	case USAR_TRIG_VOLQU:
+		t.Flags |= RPT_TRIG_VOLQU
+	case USAR_TRIG_TIMQU:
+		t.Flags |= RPT_TRIG_TIMQU
+	case USAR_TRIG_LIUSA:
+		t.Flags |= RPT_TRIG_LIUSA
+	case USAR_TRIG_ENVCL:
+		t.Flags |= RPT_TRIG_ENVCL
+	case USAR_TRIG_MACAR:
+		t.Flags |= RPT_TRIG_MACAR
+	case USAR_TRIG_EVETH:
+		// WNC: CRITICAL MAPPING - kernel bit 15 (0x00008000) → PFCP bit 12 (0x1000)
+		t.Flags |= RPT_TRIG_EVETH
+	case USAR_TRIG_EVEQU:
+		t.Flags |= RPT_TRIG_EVEQU
+	case USAR_TRIG_IPMJL:
+		t.Flags |= RPT_TRIG_IPMJL
+	case USAR_TRIG_QUVTI:
+		t.Flags |= RPT_TRIG_QUVTI
+	case USAR_TRIG_UPINT:
+		t.Flags |= RPT_TRIG_UPINT
 	}
 }
 
+// WNC: IE() serializes UsageReportTrigger to PFCP IE format per TS 29.244
+// This converts from PFCP RPT_TRIG bits (already translated from kernel USAR_TRIGGER)
+// to the proper PFCP UsageReportTrigger octet layout
+// CRITICAL: t.Flags contains RPT_TRIG_* constants (NOT USAR_TRIG_* constants!)
 func (t *UsageReportTrigger) IE() *ie.IE {
-	b := make([]byte, 4)
-	binary.LittleEndian.PutUint32(b, t.Flags)
-	return ie.NewUsageReportTrigger(b[:3]...)
+	buf := make([]byte, 3)
+
+	// WNC: Octet 5 - TS 29.244 Table 7.5.2.3-2
+	// bit 8: LIUSA, bit 7: DROTH, bit 6: STOPT, bit 5: START
+	// bit 4: QUHTI, bit 3: TIMTH, bit 2: VOLTH, bit 1: PERIO
+	if t.Flags&RPT_TRIG_LIUSA != 0 {
+		buf[0] |= 0x80
+	}
+	if t.Flags&RPT_TRIG_DROTH != 0 {
+		buf[0] |= 0x40
+	}
+	if t.Flags&RPT_TRIG_STOPT != 0 {
+		buf[0] |= 0x20
+	}
+	if t.Flags&RPT_TRIG_START != 0 {
+		buf[0] |= 0x10
+	}
+	if t.Flags&RPT_TRIG_QUHTI != 0 {
+		buf[0] |= 0x08
+	}
+	if t.Flags&RPT_TRIG_TIMTH != 0 {
+		buf[0] |= 0x04
+	}
+	if t.Flags&RPT_TRIG_VOLTH != 0 {
+		buf[0] |= 0x02
+	}
+	if t.Flags&RPT_TRIG_PERIO != 0 {
+		buf[0] |= 0x01
+	}
+
+	// WNC: Octet 6 - TS 29.244 Table 7.5.2.3-2
+	// bit 8: EVETH, bit 7: IPMJL, bit 6: EVEQU, bit 5: ENVCL
+	// bit 4: MACAR, bit 3: (reserved), bit 2: TIMQU, bit 1: VOLQU
+	if t.Flags&RPT_TRIG_EVETH != 0 {
+		buf[1] |= 0x80 // WNC: CRITICAL - Eveth is bit 8 of octet 6 for UsageReportTrigger
+	}
+	if t.Flags&RPT_TRIG_IPMJL != 0 {
+		buf[1] |= 0x40
+	}
+	if t.Flags&RPT_TRIG_EVEQU != 0 {
+		buf[1] |= 0x20
+	}
+	if t.Flags&RPT_TRIG_ENVCL != 0 {
+		buf[1] |= 0x10
+	}
+	if t.Flags&RPT_TRIG_MACAR != 0 {
+		buf[1] |= 0x08
+	}
+	// bit 3 is reserved in PFCP IE
+	if t.Flags&RPT_TRIG_TIMQU != 0 {
+		buf[1] |= 0x02
+	}
+	if t.Flags&RPT_TRIG_VOLQU != 0 {
+		buf[1] |= 0x01
+	}
+
+	// WNC: Octet 7 - TS 29.244 Table 7.5.2.3-2
+	// bit 8: (reserved), bit 7: (reserved), bit 6: (reserved), bit 5: UPINT
+	// bit 4: QUVTI, bit 3: (reserved), bit 2: (reserved), bit 1: (reserved)
+	if t.Flags&RPT_TRIG_UPINT != 0 {
+		buf[2] |= 0x10
+	}
+	if t.Flags&RPT_TRIG_QUVTI != 0 {
+		buf[2] |= 0x08
+	}
+	// bits 1-3, 6-8 are reserved in PFCP IE
+
+	// WNC: Log the PFCP octets we're sending in the Session Report Request
+	logger.PfcpLog.Infof("[UPF][PFCP] WNC: UsageReportTrigger flags=0x%08x → octets [%02x %02x %02x] (expect oct6 bit 0x80 for Eveth)",
+		t.Flags, buf[0], buf[1], buf[2])
+
+	return ie.NewUsageReportTrigger(buf...)
 }
 
 func (t *UsageReportTrigger) PERIO() bool {

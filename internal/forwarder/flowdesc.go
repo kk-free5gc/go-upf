@@ -138,6 +138,9 @@ func ParseFlowDesc(s string, ueIPv4 net.IP, ueIPv6 net.IP) (*FlowDesc, error) {
 // The gtp5g kernel module requires at least SRC_IPV4 or SRC_IPV6 to be present in the flow description
 // (validated at gtp5g/src/genl/genl_pdr.c:807-814). We must return the correct wildcard based on
 // session type to satisfy kernel validation.
+//
+// IMPORTANT: For dual-stack sessions, this function returns IPv4 wildcard. The caller (newFlowDesc)
+// is responsible for detecting dual-stack and creating BOTH IPv4 and IPv6 attributes.
 func ParseFlowDescIPNet(s string, ueIPv4 net.IP, ueIPv6 net.IP) (*net.IPNet, error) {
 	if s == "any" || s == "assigned" {
 		/* WNC:
@@ -147,10 +150,10 @@ func ParseFlowDescIPNet(s string, ueIPv4 net.IP, ueIPv6 net.IP) (*net.IPNet, err
 		no SRC/DST IP attributes were sent. The kernel requires explicit IP addresses.
 
 		Solution: Return appropriate wildcard based on session type:
-		- IPv6 session (ueIPv6 present): return ::/0 (match any IPv6)
-		- IPv4 session (ueIPv4 present): return 0.0.0.0/0 (match any IPv4)
-		- Dual-stack: prefer IPv6 if both present
-		- Fallback: return 0.0.0.0/0 if neither present
+		- IPv4-only session: return 0.0.0.0/0 (match any IPv4)
+		- IPv6-only session: return ::/0 (match any IPv6)
+		- Dual-stack session: return 0.0.0.0/0 (IPv4 wildcard)
+		  The caller will detect dual-stack and add IPv6 wildcard separately
 
 		This satisfies kernel validation while maintaining "match any" semantics.
 		The actual UE anchoring lives in the PDI/FAR; the flow description wildcard
@@ -160,23 +163,20 @@ func ParseFlowDescIPNet(s string, ueIPv4 net.IP, ueIPv6 net.IP) (*net.IPNet, err
 		*/
 
 		// WNC: Determine session type from UE IP addresses
-		if ueIPv6 != nil && len(ueIPv6) > 0 {
-			// IPv6 session - return ::/0 wildcard
+		hasIPv6Only := (ueIPv6 != nil && len(ueIPv6) > 0) && (ueIPv4 == nil || len(ueIPv4) == 0)
+
+		if hasIPv6Only {
+			// IPv6-only session - return ::/0 wildcard
 			return &net.IPNet{
 				IP:   net.IPv6zero,         // ::
 				Mask: net.CIDRMask(0, 128), // /0 - match any IPv6
 			}, nil
-		} else if ueIPv4 != nil && len(ueIPv4) > 0 {
-			// IPv4 session - return 0.0.0.0/0 wildcard
+		} else {
+			// IPv4-only or dual-stack - return 0.0.0.0/0 wildcard
+			// For dual-stack, the caller will add IPv6 wildcard separately
 			return &net.IPNet{
 				IP:   net.IPv4zero,        // 0.0.0.0
 				Mask: net.CIDRMask(0, 32), // /0 - match any IPv4
-			}, nil
-		} else {
-			// Fallback: no UE IP available, default to IPv4 wildcard
-			return &net.IPNet{
-				IP:   net.IPv4zero,
-				Mask: net.CIDRMask(0, 32),
 			}, nil
 		}
 	}
