@@ -605,7 +605,18 @@ func (g *Gtp5g) newPdi(i *ie.IE) (nl.AttrList, error) {
 						Type:  gtp5gnl.PDI_UE_ADDR_IPV6,
 						Value: nl.AttrBytes(v.IPv6Address),
 					})
-					g.log.Infof("WNC: PDI UE IPv6 address: %v", net.IP(v.IPv6Address))
+					// WNC: emit the UE IPv6 prefix length so gtp5g matches the UE's
+					// /64 rather than its exact /128 (SLAAC downlink fix). Fall back
+					// to 64 when the PFCP IE does not carry a prefix length.
+					ueIPv6PrefixLen := v.IPv6PrefixDelegationBits
+					if ueIPv6PrefixLen == 0 {
+						ueIPv6PrefixLen = 64
+					}
+					attrs = append(attrs, nl.Attr{
+						Type:  gtp5gnl.PDI_UE_ADDR_IPV6_PREFIX_LEN,
+						Value: nl.AttrU8(ueIPv6PrefixLen),
+					})
+					g.log.Infof("WNC: PDI UE IPv6 address: %v /%d", net.IP(v.IPv6Address), ueIPv6PrefixLen)
 					// WNC: Capture for flow description fallback
 					ueIPv6 = net.IP(v.IPv6Address)
 				} else {
