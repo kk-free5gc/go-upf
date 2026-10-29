@@ -9,6 +9,7 @@ import (
 	"github.com/wmnsk/go-pfcp/ie"
 
 	"github.com/free5gc/go-upf/internal/forwarder"
+	"github.com/free5gc/go-upf/internal/logger"
 	"github.com/free5gc/go-upf/internal/report"
 	logger_util "github.com/free5gc/util/logger"
 )
@@ -640,7 +641,15 @@ func (n *LocalNode) Sess(lSeid uint64) (*Sess, error) {
 }
 
 func (n *LocalNode) RemoteSess(rSeid uint64, addr net.Addr) (*Sess, error) {
-	for _, s := range n.sess {
+	for i, s := range n.sess {
+		// #WNC PDU-DROP/UPF-ORPHAN
+		// DeleteSess leaves a nil slot in n.sess for reuse, so skip it. Without this check, an SMF answer of
+		// SEID 0 to a Session Report panicked the PFCP goroutine whenever an earlier slot had been freed.
+		if s == nil {
+			logger.PfcpLog.Infof("#WNC PDU-DROP/UPF-ORPHAN RemoteSess skips freed slot UPSEID=%#x "+
+				"while looking for CPSEID=%#x", i+1, rSeid)
+			continue
+		}
 		if s.RemoteID == rSeid && s.rnode.addr.String() == addr.String() {
 			return s, nil
 		}
